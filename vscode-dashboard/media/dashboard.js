@@ -64,12 +64,33 @@
         '1_canceled': { label: 'Canceled', cls: 'canceled' },
     };
 
-    /** My local branches whose commits mention the task, current one first, then most recent. */
-    function taskBranches(taskId) {
+    /** My local branches linked to the id (`taskIds` or `runbotIds`), current one first, then most recent. */
+    function linkedBranches(key, id) {
         const data = state.git?.data;
         if (!data) return [];
-        return data.branches.filter((b) => b.taskIds.includes(taskId))
+        return data.branches.filter((b) => (b[key] || []).includes(id))
             .sort((a, b) => (b.name === data.branch) - (a.name === data.branch) || b.date - a.date);
+    }
+
+    /** Chips of the branches, a click switches to one (like `cr` without the rebase). */
+    function branchChips(branches) {
+        const chips = el('div', 'tags');
+        for (const b of branches.slice(0, 2)) {
+            const current = b.name === state.git?.data?.branch;
+            const chip = el(current ? 'span' : 'button', `branch-chip${current ? ' current' : ''}`, `⎇ ${b.name}`);
+            chip.title = current ? `${b.name} (checked out)` : `Switch to ${b.name}`;
+            if (!current) {
+                chip.disabled = Boolean(state.git?.running);
+                chip.addEventListener('click', () => vscode.postMessage({ type: 'branchAction', action: 'switch', branch: b.name }));
+            }
+            chips.append(chip);
+        }
+        if (branches.length > 2) {
+            const more = el('span', 'muted', `+${branches.length - 2}`);
+            more.title = branches.slice(2).map((b) => b.name).join('\n');
+            chips.append(more);
+        }
+        return chips;
     }
 
     function taskRow(task) {
@@ -88,25 +109,9 @@
             main.append(tags);
         }
         const status = TASK_STATES[task.state] || { label: task.state, cls: '' };
-        const branches = taskBranches(task.id);
+        const branches = linkedBranches('taskIds', task.id);
         if (branches.length) {
-            const chips = el('div', 'tags');
-            for (const b of branches.slice(0, 2)) {
-                const current = b.name === state.git?.data?.branch;
-                const chip = el(current ? 'span' : 'button', `branch-chip${current ? ' current' : ''}`, `⎇ ${b.name}`);
-                chip.title = current ? `${b.name} (checked out)` : `Switch to ${b.name}`;
-                if (!current) {
-                    chip.disabled = Boolean(state.git?.running);
-                    chip.addEventListener('click', () => vscode.postMessage({ type: 'branchAction', action: 'switch', branch: b.name }));
-                }
-                chips.append(chip);
-            }
-            if (branches.length > 2) {
-                const more = el('span', 'muted', `+${branches.length - 2}`);
-                more.title = branches.slice(2).map((b) => b.name).join('\n');
-                chips.append(more);
-            }
-            main.append(chips);
+            main.append(branchChips(branches));
         }
         row.append(stars, main, el('span', `pill ${status.cls}`, status.label));
         return row;
@@ -137,6 +142,82 @@
             summary.append(el('span', '', group.name), el('span', 'group-count', String(group.tasks.length)));
             details.append(summary, ...group.tasks.map(taskRow));
             body.append(details);
+        }
+    }
+
+    // ------------------------------------------------------------ runbot errors
+
+    function runbotErrorRow(error, card) {
+        const row = el('div', 'row runbot-error');
+        const main = el('div', 'row-main');
+        const name = link(error.name, error.url, 'row-title');
+        name.title = `Open runbot error ${error.id}`;
+        main.append(name);
+
+        const tags = el('div', 'tags');
+        tags.append(...error.versions.map((v) => tag(v)));
+        if (error.random) {
+            tags.append(tag('random', null, 'color-2'));
+        }
+        if (error.fixingPr) {
+            const fixing = link('fixing PR', error.fixingPr, 'link-tag');
+            fixing.title = error.fixingPr;
+            tags.append(fixing);
+        } else if (error.breakingPr) {
+            const breaking = link('breaking PR', error.breakingPr, 'link-tag');
+            breaking.title = `Runbot blames ${error.breakingPr}`;
+            tags.append(breaking);
+        }
+        main.append(tags);
+        if (error.triggers.length) {
+            main.append(el('div', 'muted small', error.triggers.join(', ')));
+        }
+
+        const branches = linkedBranches('runbotIds', error.id);
+        if (branches.length) {
+            main.append(branchChips(branches));
+        }
+        const side = el('div', 'runbot-error-side');
+        const seen = el('span', 'updated', ago(Date.parse(error.lastSeen)));
+        seen.title = `Last seen ${new Date(error.lastSeen).toLocaleString()}, in ${error.buildCount} builds since ${new Date(error.firstSeen).toLocaleDateString()}`;
+        side.append(seen);
+        if (card.unassigned) {
+            const assigning = card.assigning === error.id;
+            const assign = el('button', 'secondary review-button', assigning ? 'Assigning…' : 'Assign myself');
+            assign.title = 'Make me the fixer of this error on runbot';
+            assign.disabled = Boolean(card.assigning);
+            assign.addEventListener('click', () => vscode.postMessage({ type: 'assignRunbotError', errorId: error.id }));
+            side.append(assign);
+        } else if (!branches.length) {
+            const fix = el('button', 'secondary review-button', 'Fix');
+            fix.title = `Create a branch from ${error.version} in the repo of ${error.module || 'the failing code'} (the other repos go on ${error.version}),`
+                + ' then open a Claude Code tab to draft the fix';
+            fix.disabled = !state.git?.data || Boolean(state.git.running);
+            fix.addEventListener('click', () => vscode.postMessage({ type: 'fixRunbotError', errorId: error.id }));
+            side.append(fix);
+        }
+        row.append(main, side);
+        return row;
+    }
+
+    function runbotErrorGroup(key, title, errors, empty, card) {
+        const details = el('details', 'group');
+        details.open = !ui.collapsed[key];
+        details.addEventListener('toggle', () => {
+            ui.collapsed[key] = !details.open;
+            saveUi();
+        });
+        const summary = el('summary');
+        summary.append(el('span', '', title), el('span', 'group-count', String(errors.length)));
+        details.append(summary, ...(errors.length ? errors.map((e) => runbotErrorRow(e, card)) : [el('p', 'empty', empty)]));
+        return details;
+    }
+
+    function renderRunbotErrors(body, data, card) {
+        body.append(runbotErrorGroup('runbot-mine', 'Assigned to me', data.mine, `No open runbot error assigned to ${data.login}.`, card));
+        if (data.team) {
+            body.append(runbotErrorGroup('runbot-team', `Unassigned in ${data.team}`, data.unassigned,
+                'Every open error of the team has someone on it.', { ...card, unassigned: true }));
         }
     }
 
@@ -673,6 +754,10 @@
                 chip.append(name, close);
                 chips.append(chip);
             }
+            const clear = el('button', 'link-button', 'Clear all');
+            clear.title = 'Remove every task from the list (and forget which findings were drafted)';
+            clear.addEventListener('click', () => vscode.postMessage({ type: 'closeAllTaskReviews' }));
+            chips.append(clear);
             box.append(chips);
         }
         return box;
@@ -1319,7 +1404,10 @@
         taskReview: { count: (data) => (data.prs ? data.prs.filter((p) => p.state === 'open').length : ''), render: renderTaskReview },
         tasks: { count: (data) => data.filter((task) => !task.backlog).length, render: renderTasks },
         reviews: { count: (data) => data.direct.total, render: renderReviews },
+        runbotErrors: { count: (data) => data.mine.length, render: renderRunbotErrors },
     };
+    // Cards showing my branches (switch chips): redrawn when the branches or a running git action change.
+    const GIT_DEPENDENT = ['tasks', 'runbotErrors'];
 
     function renderMeta(section, card) {
         const meta = section.querySelector('.meta');
@@ -1384,7 +1472,9 @@
         state = next;
         for (const name of Object.keys(CARDS)) {
             if (!state[name]) continue;
-            const json = JSON.stringify(state[name]);
+            const json = JSON.stringify(GIT_DEPENDENT.includes(name)
+                ? [state[name], state.git?.data?.branches, state.git?.data?.branch, state.git?.running]
+                : state[name]);
             if (rendered[name] === json) continue;
             rendered[name] = json;
             renderCard(name);

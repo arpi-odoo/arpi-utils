@@ -13,6 +13,10 @@ const VERSION_RE = /^(saas-\d+\.\d+|\d+\.\d+|master)/;
 // "Task: 5136311", "task-5136311", "Task-ID: 5136311", and "opw-5136311": an opw ticket is a
 // project.task too, in the Help project (49).
 const TASK_RE = /\b(?:task(?:[- ]?id)?|opw)[-:# ]+(\d{5,})/gi;
+// Runbot errors, in commit messages and branch names: "runbot-957351", "runbot-error-957351",
+// "Runbot-error: 957351", "fix_runbot_957351", and the error links (/odoo/error/957351,
+// /odoo/runbot.build.error/957351).
+const RUNBOT_RE = /(?:(?<![a-z])runbot(?:[-_. ]?(?:build[-_.])?error)?(?:[-_:#~ ]|id)*|runbot\.odoo\.com\/odoo\/(?:runbot\.build\.)?error\/)(\d{5,})/gi;
 
 function expandHome(p) {
     return p.replace(/^~(?=$|\/)/, os.homedir());
@@ -62,6 +66,10 @@ const isTaskBranch = (name) => !BASE_RE.test(name) && VERSION_RE.test(name);
 
 function taskIdsIn(text) {
     return [...new Set([...text.matchAll(TASK_RE)].map((m) => Number(m[1])))];
+}
+
+function runbotIdsIn(text) {
+    return [...new Set([...text.matchAll(RUNBOT_RE)].map((m) => Number(m[1])))];
 }
 
 /** Base branch of a task branch in this repo (arp's rule: upgrade only has master). */
@@ -197,11 +205,13 @@ async function repoBranches(root, repo) {
             branchCache.set(key, {
                 mine: commits.some((c) => c.split('\0')[0].toLowerCase() === email),
                 taskIds: taskIdsIn(log),
+                runbotIds: runbotIdsIn(`${b.name}\n${log}`),
                 commits: commits.length,
             });
         }
         const info = branchCache.get(key);
-        if (!info.mine) return null;
+        // A branch just created for a runbot error has no commit yet: its name links it.
+        if (!info.mine && !(info.commits === 0 && info.runbotIds.length)) return null;
         const remoteSha = remoteBranches.get(b.name);
         return {
             repo,
@@ -209,6 +219,7 @@ async function repoBranches(root, repo) {
             date: b.date * 1000,
             commits: info.commits,
             taskIds: info.taskIds,
+            runbotIds: info.runbotIds,
             remote: !remoteSha ? 'missing' : remoteSha === b.sha ? 'equal' : 'differs',
         };
     });
@@ -220,9 +231,10 @@ async function listBranches(root) {
     const perRepo = await Promise.all(REPOS.map((repo) => repoBranches(root, repo).catch(() => [])));
     const byName = new Map();
     for (const b of perRepo.flat()) {
-        const entry = byName.get(b.name) || { name: b.name, date: 0, taskIds: [], repos: [] };
+        const entry = byName.get(b.name) || { name: b.name, date: 0, taskIds: [], runbotIds: [], repos: [] };
         entry.date = Math.max(entry.date, b.date);
         entry.taskIds = [...new Set([...entry.taskIds, ...b.taskIds])];
+        entry.runbotIds = [...new Set([...entry.runbotIds, ...b.runbotIds])];
         entry.repos.push({ repo: b.repo, commits: b.commits, remote: b.remote });
         byName.set(b.name, entry);
     }
@@ -273,14 +285,8 @@ async function uncommittedChanges(config, repo) {
     }) : [];
 }
 
-/**
- * Like `cr` without the rebase: in each repo, the task branch where it exists
- * (locally, or on the dev remote as last fetched), else its version branch.
- */
-async function switchBranch(config, branch, log) {
-    const root = rootOf(config);
-    const version = branch.match(VERSION_RE)?.[1] || 'master';
-    const plan = [];
+/** Refuse to move a checkout holding uncommitted changes or a rebase in progress. */
+async function checkCanSwitch(root) {
     for (const repo of REPOS) {
         const cwd = path.join(root, repo);
         if (!fs.existsSync(path.join(cwd, '.git'))) continue;
@@ -291,6 +297,58 @@ async function switchBranch(config, branch, log) {
         if (['rebase-merge', 'rebase-apply'].some((d) => fs.existsSync(path.join(gitDir, d)))) {
             throw new Error(`${repo} has a rebase in progress.`);
         }
+    }
+}
+
+/** The checkout holding the addon `module`, or null when none does. */
+function repoOfModule(config, module) {
+    const root = rootOf(config);
+    const places = { odoo: ['addons', 'odoo/addons'], enterprise: [''] };
+    for (const [repo, dirs] of Object.entries(places)) {
+        if (dirs.some((dir) => fs.existsSync(path.join(root, repo, dir, module, '__manifest__.py')))) {
+            return repo;
+        }
+    }
+    return null;
+}
+
+/** My trigram, the end of my branch names: the local part of my git email. */
+async function trigram(config) {
+    const email = await tryGit(path.join(rootOf(config), 'odoo'), ['config', 'user.email']) || '';
+    return email.split('@')[0];
+}
+
+/**
+ * New task branch `branch` in `repo`, from an up-to-date origin/<version>, then checked out
+ * everywhere like switchBranch (the other repos go on their version branch).
+ */
+async function createBranch(config, repo, branch, log) {
+    const root = rootOf(config);
+    const cwd = path.join(root, repo);
+    const version = branch.match(VERSION_RE)[1];
+    await checkCanSwitch(root);
+    if (await tryGit(cwd, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`])) {
+        throw new Error(`${repo} already has a branch ${branch}.`);
+    }
+    log(`[${repo}] git fetch origin ${version}`);
+    await git(cwd, ['fetch', '-q', 'origin', `+refs/heads/${version}:refs/remotes/origin/${version}`]);
+    log(`[${repo}] git branch --no-track ${branch} origin/${version}`);
+    await git(cwd, ['branch', '--no-track', branch, `origin/${version}`]);
+    await switchBranch(config, branch, log);
+}
+
+/**
+ * Like `cr` without the rebase: in each repo, the task branch where it exists
+ * (locally, or on the dev remote as last fetched), else its version branch.
+ */
+async function switchBranch(config, branch, log) {
+    const root = rootOf(config);
+    const version = branch.match(VERSION_RE)?.[1] || 'master';
+    await checkCanSwitch(root);
+    const plan = [];
+    for (const repo of REPOS) {
+        const cwd = path.join(root, repo);
+        if (!fs.existsSync(path.join(cwd, '.git'))) continue;
         const has = (ref) => tryGit(cwd, ['rev-parse', '-q', '--verify', ref]);
         let target;
         if (await has(`refs/heads/${branch}`)) {
@@ -362,5 +420,5 @@ function rebasePrompt(status) {
 }
 
 module.exports = {
-    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, runArp, rebasePrompt, expandHome, taskIdsIn,
+    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, createBranch, repoOfModule, trigram, runArp, rebasePrompt, expandHome, taskIdsIn,
 };

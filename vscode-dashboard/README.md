@@ -38,6 +38,18 @@ A VS Code panel summarizing work items:
   with my git email). Clicking one checks it out where it exists and the version branch elsewhere
   (like `cr` without the rebase, refused with uncommitted changes).
 - **My Tasks**: open odoo.com tasks assigned to me.
+- **Runbot Errors** (under My Tasks): the open [runbot errors](https://runbot.odoo.com/runbot/api)
+  assigned to my GitHub login, then in a second group the unassigned ones of my team
+  (`workDashboard.runbot.team`; runbot only lists errors seen in more than one build), most recently
+  seen first. **Assign myself** on an unassigned one makes me its fixer on runbot, through its JSON-2
+  API (`runbot.build.error/write`) with a runbot API key: asked the first time, kept in VS Code's secret
+  storage (*Set Runbot API Key…* / *Forget Runbot API Key*). Click an error to open it on runbot; hover the age for the build count. Like a task row,
+  each shows my local branches linked to it, by name or commit message (`runbot-<id>`,
+  `runbot-error-<id>`, `fix_runbot_<id>`, the error link), to switch to. Without a branch, my errors have **Fix**, which
+  creates `<version>-<module>-fix_runbot_<id>-<me>` from `origin/<version>` (the lowest version
+  it shows in) in the repo of the failing code, puts the other repos on that version branch (refused with
+  uncommitted changes), then opens a Claude Code tab to reproduce the error with its canonical tag and
+  draft the fix, uncommitted, ending with a commit message carrying `runbot-<id>`.
 - **Task Review** (above Review Requests): one odoo.com task under review. Load it by id or
   link, from the *Review* button of a review request, or with the
   *Review a Task…* command; the last few stay as chips. It shows the task (description folded),
@@ -114,6 +126,7 @@ A VS Code panel summarizing work items:
 | `workDashboard.git.prQuery` | `org:odoo org:odoo-dev` | where to look for my PRs (100 most recent) |
 | `workDashboard.summary.claudePath` | `claude` | CLI used for the Current Dev summary |
 | `workDashboard.summary.model` | `haiku` | model of that summary, empty = CLI default |
+| `workDashboard.runbot.team` | `rd-vidange-hr` | its unassigned runbot errors are listed too, empty = mine only |
 | `workDashboard.refreshMinutes` | `10` | 0 = no auto refresh |
 
 ## How it works

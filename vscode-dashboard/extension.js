@@ -9,17 +9,19 @@ const {
     fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, getSession,
 } = require('./github');
 const {
-    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, runArp, rebasePrompt, expandHome,
+    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, createBranch, repoOfModule, trigram, runArp, rebasePrompt, expandHome,
 } = require('./git');
 const { summarizeBranch, cachedSummary } = require('./summary');
 const { searchTaskForPrs } = require('./tasksearch');
-const { fetchRunbotStatus, runbotPrompt } = require('./runbot');
+const { fetchRunbotStatus, runbotPrompt, RUNBOT } = require('./runbot');
+const { fetchMyRunbotErrors, errorBranchName, runbotErrorPrompt } = require('./runboterrors');
 const {
     parseReviewKey, isPrKey, readTask, readPrTask, findTaskPrs, findPrKeyPrs, mainBranch, myOpenThreads, findingsPath, readFindings, addFindingExcerpts, createDraftReview, reviewTaskPrompt,
     applyPendingActions, findDraft, askCommentPrompt,
 } = require('./taskreview');
 
 const SECRET_API_KEY = 'workDashboard.odooApiKey';
+const SECRET_RUNBOT_KEY = 'workDashboard.runbotApiKey';
 
 let context = null;
 
@@ -213,6 +215,17 @@ async function closeTaskReview(taskId) {
     await context.globalState.update(TASK_REVIEW_KEY, {
         ...memo, recent, posted, current: memo.current === taskId ? (recent[0]?.id ?? null) : memo.current,
     });
+    await refreshCard('taskReview');
+}
+
+/** Empty the recent list, as closing each task of it one by one would. */
+async function closeAllTaskReviews() {
+    const memo = taskReviewMemo();
+    const posted = { ...memo.posted };
+    for (const r of memo.recent) {
+        delete posted[r.id];
+    }
+    await context.globalState.update(TASK_REVIEW_KEY, { ...memo, recent: [], posted, current: null });
     await refreshCard('taskReview');
 }
 
@@ -429,6 +442,16 @@ function watchFindings() {
     return { dispose: () => { clearTimeout(timeout); findingsWatcher.close(); } };
 }
 
+/** Runbot errors assigned to me: runbot knows people by their GitHub login. */
+async function fetchRunbotErrorsCard(cfg) {
+    const session = await getSession(false);
+    if (!session) {
+        throw new CardError('Not signed in to GitHub (runbot assigns errors by GitHub login).', 'githubSignIn', 'Sign in to GitHub');
+    }
+    const team = cfg.get('runbot.team') || null;
+    return { login: session.account.label, team, ...await fetchMyRunbotErrors(session.account.label, team) };
+}
+
 const CARDS = {
     git: fetchGitCard,
     taskReview: fetchTaskReviewCard,
@@ -444,6 +467,7 @@ const CARDS = {
         }
     },
     reviews: fetchReviewRequests,
+    runbotErrors: fetchRunbotErrorsCard,
 };
 
 /** Per card: { loading, error, action, actionLabel, data, fetchedAt } */
@@ -549,7 +573,7 @@ let statusItem = null;
 function updateStatusBar() {
     const parts = [];
     const tips = [];
-    const { tasks, reviews } = state;
+    const { tasks, reviews, runbotErrors } = state;
     if (tasks.error) {
         parts.push('$(warning) Tasks');
         tips.push(`Tasks: ${tasks.error}`);
@@ -565,6 +589,10 @@ function updateStatusBar() {
         parts.push(`$(git-pull-request) ${reviews.data.direct.total}`);
         tips.push(`${reviews.data.direct.total} PRs requesting your review`
             + (reviews.data.team ? ` (+${reviews.data.team.total} via teams)` : ''));
+    }
+    if (runbotErrors.data?.mine.length) {
+        parts.push(`$(bug) ${runbotErrors.data.mine.length}`);
+        tips.push(`${runbotErrors.data.mine.length} runbot errors assigned to you`);
     }
     statusItem.text = parts.join('  ') || '$(sync~spin) Dashboard';
     statusItem.tooltip = `Work Dashboard\n${tips.join('\n')}`;
@@ -739,6 +767,92 @@ async function fixRunbotWithClaude(buildId) {
     await openClaude(runbotPrompt({ runbot, builds: failing, root: data.root, branch: data.branch }));
 }
 
+/** Branch for a runbot error of the card, from its lowest version, then a Claude Code tab to draft the fix. */
+async function fixRunbotError(errorId) {
+    const data = state.runbotErrors.data;
+    const found = data?.mine.find((e) => e.id === errorId);
+    if (!found || state.git.running) {
+        return;
+    }
+    const cfg = config();
+    // The logged file can be the test framework's: the failing module tells the repo better.
+    const error = { ...found, repo: (found.module && repoOfModule(cfg, found.module)) || found.repo };
+    const branch = errorBranchName(error, await trigram(cfg));
+    const log = (line) => line && gitOutput.appendLine(line);
+    setCardState('git', { running: 'createBranch' });
+    log(`$ create ${branch} for runbot error ${errorId}`);
+    try {
+        await createBranch(cfg, error.repo, branch, log);
+        setCardState('git', { lastAction: { action: 'createBranch', result: 'ok', at: Date.now() } });
+    } catch (e) {
+        log(`ERROR ${e.message}`);
+        setCardState('git', { lastAction: { action: 'createBranch', result: 'error', at: Date.now() } });
+        vscode.window.showErrorMessage(`Work Dashboard: ${e.message}`);
+        return;
+    } finally {
+        log('');
+        setCardState('git', { running: null });
+        refreshCard('git', { fetch: false });
+    }
+    await openClaude(runbotErrorPrompt({
+        error,
+        branch,
+        root: expandHome(cfg.get('git.root') || '~'),
+    }));
+}
+
+async function setRunbotApiKey() {
+    const key = await vscode.window.showInputBox({
+        title: 'Runbot API key',
+        prompt: `Generate one in ${RUNBOT}: My Preferences → Account Security → New API Key. Stored in VS Code's secret storage.`,
+        password: true,
+        ignoreFocusOut: true,
+        validateInput: (value) => (value.trim() ? null : 'The key cannot be empty'),
+    });
+    if (!key) {
+        return null;
+    }
+    await context.secrets.store(SECRET_RUNBOT_KEY, key.trim());
+    return key.trim();
+}
+
+/** Make me the fixer of an unassigned error of my team, through runbot's JSON-2 API. */
+async function assignRunbotError(errorId) {
+    const error = state.runbotErrors.data?.unassigned.find((e) => e.id === errorId);
+    if (!error || state.runbotErrors.assigning) {
+        return;
+    }
+    const apiKey = (await context.secrets.get(SECRET_RUNBOT_KEY)) || (await setRunbotApiKey());
+    if (!apiKey) {
+        return;
+    }
+    setCardState('runbotErrors', { assigning: errorId });
+    try {
+        const client = new OdooClient({ url: RUNBOT, apiKey });
+        await client.call('runbot.build.error', 'write', { ids: [errorId], vals: { responsible: await client.uid() } });
+        // Move it to my errors now; the next refresh reads it back from runbot.
+        const data = state.runbotErrors.data;
+        setCardState('runbotErrors', {
+            data: {
+                ...data,
+                mine: [...data.mine, error].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen)),
+                unassigned: data.unassigned.filter((e) => e.id !== errorId),
+            },
+        });
+    } catch (e) {
+        if (e instanceof OdooError && e.status === 401) {
+            const again = 'Set Runbot API key…';
+            if (await vscode.window.showErrorMessage(`Work Dashboard: runbot rejected the API key (${e.message}).`, again) === again) {
+                await setRunbotApiKey();
+            }
+        } else {
+            vscode.window.showErrorMessage(`Work Dashboard: could not assign runbot error ${errorId}: ${e.message}`);
+        }
+    } finally {
+        setCardState('runbotErrors', { assigning: null });
+    }
+}
+
 async function resolveThread(threadId) {
     try {
         await resolveReviewThread(threadId);
@@ -847,6 +961,9 @@ function setupPanel(newPanel) {
             case 'closeTaskReview':
                 closeTaskReview(typeof message.taskId === 'string' ? message.taskId : Number(message.taskId));
                 break;
+            case 'closeAllTaskReviews':
+                closeAllTaskReviews();
+                break;
             case 'reviewTask':
                 reviewTaskWithClaude();
                 break;
@@ -871,6 +988,12 @@ function setupPanel(newPanel) {
                 break;
             case 'openFile':
                 openRepoFile(message.repo, message.path, message.line);
+                break;
+            case 'assignRunbotError':
+                assignRunbotError(Number(message.errorId));
+                break;
+            case 'fixRunbotError':
+                fixRunbotError(Number(message.errorId));
                 break;
             case 'branchAction':
                 runBranchAction(message.action, message.branch);
@@ -917,7 +1040,10 @@ function renderHtml(webview, media) {
 <body>
     <main class="grid">
         ${cardHtml('git', 'Current Dev', 'wide')}
-        ${cardHtml('tasks', 'My Tasks')}
+        <div class="stack">
+            ${cardHtml('tasks', 'My Tasks')}
+            ${cardHtml('runbotErrors', 'Runbot Errors')}
+        </div>
         <div class="stack">
             ${cardHtml('taskReview', 'Task Review')}
             ${cardHtml('reviews', 'Review Requests')}
@@ -981,6 +1107,11 @@ function activate(ctx) {
         watchFindings(),
         vscode.commands.registerCommand('workDashboard.setApiKey', setApiKey),
         vscode.commands.registerCommand('workDashboard.githubSignIn', githubSignIn),
+        vscode.commands.registerCommand('workDashboard.setRunbotApiKey', setRunbotApiKey),
+        vscode.commands.registerCommand('workDashboard.clearRunbotApiKey', async () => {
+            await ctx.secrets.delete(SECRET_RUNBOT_KEY);
+            vscode.window.showInformationMessage('Work Dashboard: runbot API key forgotten.');
+        }),
         vscode.commands.registerCommand('workDashboard.clearApiKey', async () => {
             await ctx.secrets.delete(SECRET_API_KEY);
             vscode.window.showInformationMessage('Work Dashboard: Odoo API key forgotten.');
@@ -990,6 +1121,7 @@ function activate(ctx) {
             if (event.provider.id === 'github') {
                 refreshCard('reviews');
                 refreshCard('taskReview');
+                refreshCard('runbotErrors');
                 refreshCard('git', { fetch: false });
             }
         }),

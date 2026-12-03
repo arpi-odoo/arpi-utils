@@ -108,4 +108,4 @@ function runbotPrompt({ runbot, builds, root, branch }) {
     ].join('\n');
 }
 
-module.exports = { fetchRunbotStatus, runbotPrompt };
+module.exports = { fetchRunbotStatus, runbotPrompt, api, RUNBOT, API };

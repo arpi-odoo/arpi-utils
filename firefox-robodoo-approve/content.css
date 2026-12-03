@@ -1,0 +1,13 @@
+.robodoo-rplus-btn {
+  margin-right: 8px;
+  padding: 5px 12px;
+  border: 1px solid rgba(31, 35, 40, 0.15);
+  border-radius: 6px;
+  background: #8250df;
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.robodoo-rplus-btn:hover { background: #6e40c9; }
+.robodoo-rplus-btn:disabled { opacity: 0.6; cursor: default; }

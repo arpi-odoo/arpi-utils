@@ -10,8 +10,9 @@ const path = require('path');
 const REPOS = ['odoo', 'enterprise', 'upgrade'];
 const BASE_RE = /^(master|\d+\.\d+|saas-\d+\.\d+)$/;
 const VERSION_RE = /^(saas-\d+\.\d+|\d+\.\d+|master)/;
-// "Task: 5136311", "task-5136311", "Task-ID: 5136311"
-const TASK_RE = /\btask(?:[- ]?id)?[-:# ]+(\d{5,})/gi;
+// "Task: 5136311", "task-5136311", "Task-ID: 5136311", and "opw-5136311": an opw ticket is a
+// project.task too, in the Help project (49).
+const TASK_RE = /\b(?:task(?:[- ]?id)?|opw)[-:# ]+(\d{5,})/gi;
 
 function expandHome(p) {
     return p.replace(/^~(?=$|\/)/, os.homedir());
@@ -361,5 +362,5 @@ function rebasePrompt(status) {
 }
 
 module.exports = {
-    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, runArp, rebasePrompt, expandHome,
+    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, runArp, rebasePrompt, expandHome, taskIdsIn,
 };

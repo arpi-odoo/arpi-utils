@@ -3,6 +3,7 @@
 
 const vscode = require('vscode');
 const { CardError } = require('./errors');
+const { taskIdsIn } = require('./git');
 
 // 'repo' is needed to see private repositories (odoo/enterprise...).
 const SCOPES = ['repo'];
@@ -48,6 +49,8 @@ function toPullRequest(item) {
         draft: Boolean(item.draft),
         updated: item.updated_at,
         labels: item.labels.map((label) => ({ name: label.name, color: label.color })),
+        // For the Task Review card.
+        taskId: taskIdsIn(`${item.title}\n${item.body || ''}`)[0] || null,
     };
 }
 
@@ -99,6 +102,29 @@ async function graphql(token, query, variables = {}) {
         throw new Error(`GitHub: ${body.errors?.[0]?.message || body.message || `HTTP ${response.status}`}`);
     }
     return body.data;
+}
+
+/** GET on the REST API: parsed JSON, or the text with `raw` (file contents). Null on 404. */
+async function rest(token, apiPath, { raw = false } = {}) {
+    let response;
+    try {
+        response = await fetch(`${API}${apiPath}`, {
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Accept': raw ? 'application/vnd.github.raw' : 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+            },
+            signal: AbortSignal.timeout(30000),
+        });
+    } catch (e) {
+        throw new Error(`Cannot reach GitHub: ${e.cause?.message || e.message}`);
+    }
+    if (response.status === 404) return null;
+    if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(`GitHub: ${body.message || `HTTP ${response.status}`}`);
+    }
+    return raw ? response.text() : response.json();
 }
 
 const MY_PRS_QUERY = `
@@ -171,7 +197,7 @@ async function fetchMyPullRequests(config) {
     if (!session) {
         return null;
     }
-    const q = `is:pr author:@me ${config.get('git.prQuery') || 'org:odoo'} sort:updated-desc`;
+    const q = `is:pr author:@me ${config.get('git.prQuery') || 'org:odoo org:odoo-dev'} sort:updated-desc`;
     const data = await graphql(session.accessToken, MY_PRS_QUERY, { q });
     return data.search.nodes.filter((node) => node.number).map(toMyPullRequest);
 }
@@ -183,7 +209,7 @@ const THREAD_FIELDS = `
   reviewThreads(first: 100) {
     nodes {
       id isResolved isOutdated subjectType path line originalLine startLine originalStartLine
-      comments(first: 30) { nodes { author { login } body url createdAt diffHunk } }
+      comments(first: 30) { nodes { author { login } body bodyHTML url createdAt diffHunk state } }
     }
   }`;
 
@@ -216,16 +242,70 @@ async function fetchReviewThreads(prs) {
                 // Outdated threads lose their line on the current head: fall back to the original one.
                 line: t.line ?? t.originalLine,
                 startLine: t.line ? t.startLine : t.originalStartLine,
+                // The diff hunk is from the commit the thread was made on: its lines are in that numbering.
+                originalLine: t.originalLine,
+                originalStartLine: t.originalStartLine,
                 diffHunk: t.comments.nodes[0].diffHunk,
                 comments: t.comments.nodes.map((c) => ({
                     author: c.author?.login || 'ghost',
                     body: c.body,
+                    images: [],
+                    imageSources: imageSources(c.bodyHTML),
                     url: c.url,
                     created: c.createdAt,
+                    pending: c.state === 'PENDING',
                 })),
             }));
     });
+    await loadImages(Object.values(result).flat().flatMap((t) => t.comments));
     return result;
+}
+
+// Images of comments: the markdown only has github.com/user-attachments URLs, which need a
+// browser session on private repos. bodyHTML has them signed (valid a few minutes): download
+// them here and hand them to the webview as data: URIs, so it never loads anything remote.
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_CACHED_IMAGES = 100;
+const imageCache = new Map();
+
+/** The images of a rendered comment, in order (emojis left out), as the markdown has them. */
+function imageSources(html) {
+    return [...String(html || '').matchAll(/<img\b[^>]*>/gi)]
+        .filter((m) => !/\bclass="[^"]*\bemoji\b/.test(m[0]))
+        .map((m) => (m[0].match(/\bsrc="([^"]*)"/) || [])[1]?.replace(/&amp;/g, '&') || null);
+}
+
+async function downloadImage(src) {
+    try {
+        const url = new URL(src);
+        if (url.protocol !== 'https:' || !url.hostname.endsWith('.githubusercontent.com')) return null;
+        const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+        const type = response.headers.get('content-type') || '';
+        if (!response.ok || !type.startsWith('image/')) return null;
+        const bytes = Buffer.from(await response.arrayBuffer());
+        return bytes.length > MAX_IMAGE_BYTES ? null : `data:${type.split(';')[0]};base64,${bytes.toString('base64')}`;
+    } catch {
+        return null;
+    }
+}
+
+/** Fills `images` of the comments (data: URI or null each), cached per comment and image. */
+async function loadImages(comments) {
+    await Promise.all(comments.map(async (c) => {
+        const sources = c.imageSources;
+        delete c.imageSources;
+        c.images = await Promise.all(sources.map((src, i) => {
+            if (!src) return null;
+            const key = `${c.url}\n${c.body}\n${i}`;
+            if (!imageCache.has(key)) {
+                if (imageCache.size >= MAX_CACHED_IMAGES) imageCache.delete(imageCache.keys().next().value);
+                // Failed downloads are retried on the next refresh.
+                imageCache.set(key, downloadImage(src).then((uri) => uri || (imageCache.delete(key), null)));
+            }
+            return imageCache.get(key);
+        }));
+    }));
 }
 
 /** Mark a review thread (GraphQL node id) as resolved on GitHub. */
@@ -277,32 +357,6 @@ function commentsPrompt({ cwd, branch, localSha, pr, threads }) {
     ].join('\n');
 }
 
-/** Prompt for Claude Code to review someone else's PR; cwd is its local checkout, if any. */
-function reviewPrompt({ pr, cwd }) {
-    const where = cwd
-        ? [
-            `My local checkout of ${pr.repo} is ${cwd}; it is on my own branch, so do not check out, reset or`,
-            `modify anything there. Fetch the PR head without checking it out (\`git -C ${cwd} fetch`,
-            `https://github.com/${pr.repo} pull/${pr.number}/head\`) and read its files with`,
-            '`git show FETCH_HEAD:<path>` when the diff does not give enough context.',
-        ]
-        : ['There is no local checkout of this repository: read the files through `gh api` when the diff is not enough.'];
-    return [
-        `Review the PR ${pr.repo}#${pr.number} "${pr.title}" by ${pr.author} (${pr.url}), which awaits my review.`,
-        ...where,
-        '',
-        'How to proceed:',
-        `1. Read the description, the commits and the existing discussion (\`gh pr view ${pr.number} -R ${pr.repo} --comments\`,`,
-        `   \`gh api repos/${pr.repo}/pulls/${pr.number}/comments\`), then the diff (\`gh pr diff ${pr.number} -R ${pr.repo}\`).`,
-        '2. Review it with the odoo-review skill (house rules, web guidelines, security), plus the hr-upgrade-scripts',
-        '   skill for upgrade scripts. Look for bugs first: wrong behaviour, missed cases, multi-company, access',
-        '   rights, performance (queries in loops), missing or weak tests, missing upgrade script for a renamed or',
-        '   removed field/model/xmlid. Check the callers and overrides of what it changes, in enterprise too.',
-        '3. Do not repeat points already raised in the discussion, and skip nitpicks the linters catch.',
-        '4. Do not post anything on GitHub (no comment, no review, no approval) and do not change any file.',
-        '5. End with a verdict (approve / changes needed / questions) and the findings, most important first, each',
-        '   with its file:line, why it matters, and a short comment I can post on that line.',
-    ].join('\n');
-}
-
-module.exports = { fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, reviewPrompt, getSession };
+module.exports = {
+    fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, getSession, graphql, rest,
+};

@@ -145,4 +145,4 @@ function cachedSummary(cache, branch) {
     return (cache.get('workDashboard.summaries') || {})[branch] || null;
 }
 
-module.exports = { summarizeBranch, cachedSummary };
+module.exports = { summarizeBranch, cachedSummary, htmlToText, runClaude };

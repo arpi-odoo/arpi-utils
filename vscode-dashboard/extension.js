@@ -1,16 +1,23 @@
 const vscode = require('vscode');
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 const { OdooClient, OdooError } = require('./odoo');
 const { CardError } = require('./errors');
 const { fetchTasks, countTasks } = require('./tasks');
 const {
-    fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, reviewPrompt, getSession,
+    fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, getSession,
 } = require('./github');
 const {
     fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, runArp, rebasePrompt, expandHome,
 } = require('./git');
 const { summarizeBranch, cachedSummary } = require('./summary');
+const { searchTaskForPrs } = require('./tasksearch');
+const { fetchRunbotStatus, runbotPrompt } = require('./runbot');
+const {
+    parseReviewKey, isPrKey, readTask, readPrTask, findTaskPrs, findPrKeyPrs, mainBranch, myOpenThreads, findingsPath, readFindings, addFindingExcerpts, createDraftReview, reviewTaskPrompt,
+    applyPendingActions, findDraft, askCommentPrompt,
+} = require('./taskreview');
 
 const SECRET_API_KEY = 'workDashboard.odooApiKey';
 
@@ -39,11 +46,31 @@ async function fetchGitCard(cfg, options) {
             ? { prs: previous.prs, prError: previous.prError }
             : fetchMyPullRequests(cfg).then((list) => ({ prs: list, prError: null }), (e) => ({ prs: previous?.prs ?? null, prError: e.message })),
     ]);
-    const threads = options.fetch === false && previous
-        ? { threads: previous.threads, threadsError: previous.threadsError }
-        : await fetchReviewThreads(currentPrs({ ...status, ...prs }).map(({ pr }) => pr))
-            .then((t) => ({ threads: t, threadsError: null }), (e) => ({ threads: previous?.threads ?? null, threadsError: e.message }));
-    return { ...status, ...prs, ...threads, odooUrl: cfg.get('odoo.url').replace(/\/+$/, '') };
+    const local = options.fetch === false && previous;
+    const [threads, runbot] = await Promise.all([
+        local
+            ? { threads: previous.threads, threadsError: previous.threadsError }
+            : fetchReviewThreads(currentPrs({ ...status, ...prs }).map(({ pr }) => pr))
+                .then((t) => ({ threads: t, threadsError: null }), (e) => ({ threads: previous?.threads ?? null, threadsError: e.message })),
+        fetchRunbotCard(status, previous, local),
+    ]);
+    return { ...status, ...prs, ...threads, ...runbot, odooUrl: cfg.get('odoo.url').replace(/\/+$/, '') };
+}
+
+/** Runbot batch of the current branch; a local refresh keeps the known one when the branch did not change. */
+async function fetchRunbotCard(status, previous, local) {
+    if (!status.branch) {
+        return { runbot: null, runbotError: null };
+    }
+    if (local && previous.branch === status.branch) {
+        return { runbot: previous.runbot, runbotError: previous.runbotError };
+    }
+    const localShas = Object.fromEntries(status.repos.filter((r) => r.kind === 'task').map((r) => [r.repo, r.sha]));
+    try {
+        return { runbot: await fetchRunbotStatus(status.branch, localShas), runbotError: null };
+    } catch (e) {
+        return { runbot: previous?.branch === status.branch ? previous.runbot : null, runbotError: e.message };
+    }
 }
 
 /** The open PR of each repo on a task branch (the most recently updated one), as { repo, pr }. */
@@ -54,14 +81,359 @@ function currentPrs(data) {
     });
 }
 
+async function odooClient(cfg) {
+    const apiKey = await getApiKey();
+    if (!apiKey) {
+        throw new CardError('No Odoo API key set.', 'setApiKey', 'Set API key…');
+    }
+    return new OdooClient({ url: cfg.get('odoo.url'), database: cfg.get('odoo.database'), apiKey });
+}
+
+// ---------------------------------------------------------------------------
+// Task Review card
+// ---------------------------------------------------------------------------
+
+const TASK_REVIEW_KEY = 'workDashboard.taskReview';
+
+/**
+ * { current: task id, recent: [{ id, name }], posted: { taskId: [finding keys] } }. An id is an
+ * odoo.com task id (number) or, for a PR reviewed without a task, its "owner/repo#123" (string).
+ */
+function taskReviewMemo() {
+    return { current: null, recent: [], posted: {}, ...context.globalState.get(TASK_REVIEW_KEY) };
+}
+
+/** Claude's findings on the task, with the code each one targets. */
+async function loadFindings(token, taskId, prs) {
+    const review = readFindings(context.globalStorageUri.fsPath, taskId, taskReviewMemo().posted[taskId] || []);
+    if (review?.findings.length) {
+        await addFindingExcerpts(token, prs, review.findings);
+    }
+    return review;
+}
+
+function reviewsDir() {
+    return path.join(context.globalStorageUri.fsPath, 'reviews');
+}
+
+async function fetchTaskReviewCard(cfg) {
+    const memo = taskReviewMemo();
+    const base = { taskId: memo.current, recent: memo.recent };
+    if (!memo.current) {
+        return base;
+    }
+    const session = await getSession(false);
+    if (!session) {
+        throw new CardError('Not signed in to GitHub.', 'githubSignIn', 'Sign in to GitHub');
+    }
+    const prQuery = cfg.get('git.prQuery') || 'org:odoo org:odoo-dev';
+    let task;
+    let prs;
+    if (isPrKey(memo.current)) {
+        task = await readPrTask(session.accessToken, memo.current);
+        if (!task) {
+            throw new CardError(`PR ${memo.current} not found (or not readable with this GitHub account).`);
+        }
+        prs = await findPrKeyPrs(session.accessToken, task, prQuery);
+        delete task.node;
+    } else {
+        const client = await odooClient(cfg);
+        try {
+            task = await readTask(client, memo.current);
+        } catch (e) {
+            if (e instanceof OdooError && e.status === 401) {
+                throw new CardError(`Odoo rejected the API key (${e.message}). It may have expired.`, 'setApiKey', 'Set API key…');
+            }
+            throw e;
+        }
+        if (!task) {
+            throw new CardError(`Task ${memo.current} not found (or not readable with this API key).`);
+        }
+        prs = await findTaskPrs(session.accessToken, task.id, prQuery);
+    }
+    const open = prs.filter((p) => p.state === 'open');
+    const threads = await fetchReviewThreads(open.map((p) => ({ fullRepo: p.repo, number: p.number }))) || {};
+    for (const pr of open) {
+        pr.threads = myOpenThreads(threads[`${pr.repo}#${pr.number}`], session.account.label);
+    }
+    const branch = mainBranch(prs);
+    let runbot = null;
+    let runbotError = null;
+    if (branch) {
+        try {
+            runbot = await fetchRunbotStatus(branch, {});
+        } catch (e) {
+            runbotError = e.message;
+        }
+    }
+    // Remember the task name for the recent list.
+    await context.globalState.update(TASK_REVIEW_KEY, {
+        ...memo,
+        recent: memo.recent.map((r) => (r.id === task.id ? { id: task.id, name: task.name } : r)),
+    });
+    return {
+        ...base,
+        recent: taskReviewMemo().recent,
+        login: session.account.label,
+        task,
+        prs,
+        branch,
+        runbot,
+        runbotError,
+        review: await loadFindings(session.accessToken, task.id, prs),
+        findingsFile: findingsPath(context.globalStorageUri.fsPath, task.id),
+    };
+}
+
+/**
+ * Show a task in the Task Review card: from an id, a "task-123" string or a task link; or a PR
+ * without a task, from its link or "owner/repo#123".
+ */
+async function openTaskReview(query) {
+    const taskId = parseReviewKey(query);
+    if (!taskId) {
+        vscode.window.showWarningMessage('Work Dashboard: give a task id, an odoo.com task link or a GitHub PR link.');
+        return;
+    }
+    const memo = taskReviewMemo();
+    const known = memo.recent.find((r) => r.id === taskId);
+    const fallback = isPrKey(taskId) ? `PR ${taskId}` : `Task ${taskId}`;
+    const recent = [{ id: taskId, name: known?.name || fallback }, ...memo.recent.filter((r) => r.id !== taskId)].slice(0, 6);
+    await context.globalState.update(TASK_REVIEW_KEY, { ...memo, current: taskId, recent });
+    // Drop the previous task at once rather than showing it until the fetch ends.
+    setCardState('taskReview', { data: { taskId, recent }, error: null });
+    await refreshCard('taskReview');
+}
+
+async function closeTaskReview(taskId) {
+    const memo = taskReviewMemo();
+    const recent = memo.recent.filter((r) => r.id !== taskId);
+    const posted = { ...memo.posted };
+    delete posted[taskId];
+    await context.globalState.update(TASK_REVIEW_KEY, {
+        ...memo, recent, posted, current: memo.current === taskId ? (recent[0]?.id ?? null) : memo.current,
+    });
+    await refreshCard('taskReview');
+}
+
+/** PR without a task: look for its task in the pipe, shown under the card header. */
+async function searchTaskForPr() {
+    const data = state.taskReview.data;
+    if (!data?.task?.isPr) return;
+    const key = data.task.id;
+    setCardState('taskReview', { search: { key, loading: true } });
+    let search;
+    try {
+        const cfg = config();
+        const result = await searchTaskForPrs({
+            client: await odooClient(cfg),
+            projectIds: cfg.get('tasks.projectIds') || [],
+            // Only the PR of the card has its description at hand; the others bring title and branch.
+            prs: data.prs.map((p) => ({ ...p, body: `${p.repo}#${p.number}` === key ? data.task.description : '' })),
+            claudePath: expandHome(cfg.get('summary.claudePath') || 'claude'),
+            model: cfg.get('summary.model'),
+        });
+        search = { key, loading: false, ...result };
+    } catch (e) {
+        search = { key, loading: false, error: e.message };
+    }
+    // Keep the answer only if the card still shows that PR.
+    if (state.taskReview.data?.task?.id === key) {
+        setCardState('taskReview', { search });
+    }
+}
+
+async function reviewTaskWithClaude() {
+    const data = state.taskReview.data;
+    if (!data?.task || !data.prs?.some((p) => p.state === 'open')) {
+        vscode.window.showInformationMessage('Work Dashboard: this task has no open PR to review.');
+        return;
+    }
+    if (data.task.cancelled) {
+        const open = data.prs.filter((p) => p.state === 'open').map((p) => `${p.repo}#${p.number}`).join(', ');
+        vscode.window.showWarningMessage(`Work Dashboard: task #${data.task.id} is cancelled: close ${open} instead of reviewing.`);
+        return;
+    }
+    fs.mkdirSync(reviewsDir(), { recursive: true });
+    await openClaude(reviewTaskPrompt({
+        task: data.task,
+        prs: data.prs,
+        runbot: data.runbot,
+        root: expandHome(config().get('git.root') || '~'),
+        file: data.findingsFile,
+        login: data.login,
+    }));
+}
+
+/** Claude Code tab to question one comment of the review: a finding, or the verdict on one of my drafts. */
+async function askClaudeAboutComment(key) {
+    const data = state.taskReview.data;
+    const review = data?.review;
+    const finding = review?.findings.find((f) => f.key === key);
+    const pending = !finding && review?.pending.find((p) => p.key === key);
+    if (!finding && !pending) {
+        return;
+    }
+    const entry = finding || pending;
+    const pr = data.prs.find((p) => p.state === 'open' && p.repo === entry.repo && p.number === entry.number);
+    await openClaude(askCommentPrompt({
+        task: data.task,
+        pr,
+        finding,
+        pending,
+        draft: pending?.commentId && pr ? findDraft(pr, pending.commentId) : null,
+        root: expandHome(config().get('git.root') || '~'),
+        file: data.findingsFile,
+    }));
+}
+
+/** Resolve earlier threads of the task's PRs on GitHub (public, at once). */
+async function resolveTaskThreads(ids) {
+    const done = [];
+    const errors = [];
+    for (const id of ids) {
+        try {
+            await resolveReviewThread(id);
+            done.push(id);
+        } catch (e) {
+            errors.push(e.message);
+        }
+    }
+    if (errors.length) {
+        vscode.window.showErrorMessage(`Work Dashboard: could not resolve ${errors.length} comment(s) (${errors[0]}).`);
+    }
+    // Drop them locally rather than refetching the whole card.
+    const data = state.taskReview.data;
+    if (data?.prs) {
+        const prs = data.prs.map((pr) => (pr.threads ? { ...pr, threads: pr.threads.filter((t) => !done.includes(t.id)) } : pr));
+        setCardState('taskReview', { data: { ...data, prs } });
+    } else {
+        panel?.webview.postMessage({ type: 'state', state });
+    }
+}
+
+/**
+ * Turn the selected findings and replies into pending reviews, one per PR; nothing is submitted.
+ * `single` is a lone finding posted from its row: no confirmation popup then, the row says it.
+ */
+async function draftTaskReview(keys, { single = false } = {}) {
+    const data = state.taskReview.data;
+    const review = data?.review;
+    if (!review || state.taskReview.drafting) return;
+    const selected = review.findings.filter((f) => keys.includes(f.key) && !f.posted);
+    const replies = review.threads.filter((t) => t.key && keys.includes(t.key) && !t.posted);
+    const pendingActions = review.pending.filter((p) => p.action !== 'keep' && keys.includes(p.key) && !p.posted);
+    if (!selected.length && !replies.length && !pendingActions.length) return;
+    const session = await getSession(false);
+    if (!session) {
+        vscode.window.showErrorMessage('Work Dashboard: sign in to GitHub first.');
+        return;
+    }
+    setCardState('taskReview', { drafting: true });
+    const done = [];
+    const errors = [];
+    const drafted = [];
+    for (const pr of data.prs.filter((p) => p.state === 'open')) {
+        const findings = selected.filter((f) => f.repo === pr.repo && f.number === pr.number);
+        const prReplies = replies.filter((r) => pr.threads?.some((t) => t.id === r.id));
+        const prPending = pendingActions.filter((p) => p.repo === pr.repo && p.number === pr.number);
+        if (!findings.length && !prReplies.length && !prPending.length) continue;
+        // The PR summary goes with the findings: a review made of replies only has no body.
+        const summary = findings.length ? review.prs.find((p) => p.repo === pr.repo && p.number === pr.number)?.summary : '';
+        try {
+            // First fix up my existing drafts (body, edits, deletions), then add the new ones.
+            if (prPending.length) {
+                const applied = await applyPendingActions(session.accessToken, pr, prPending);
+                done.push(...applied.applied);
+                drafted.push({ pr, anchored: 0, inBody: 0, replied: [], pendingApplied: applied.applied.length });
+                if (applied.errors.length) {
+                    errors.push(`${pr.repo}#${pr.number}: ${applied.errors.length} draft change(s) failed (${applied.errors[0]})`);
+                }
+            }
+            if (!findings.length && !prReplies.length) continue;
+            const result = await createDraftReview(session.accessToken, pr, findings, summary, prReplies);
+            done.push(...findings.map((f) => f.key), ...result.replied);
+            drafted.push({ pr, ...result });
+            if (result.replyErrors.length) {
+                errors.push(`${pr.repo}#${pr.number}: ${result.replyErrors.length} reply(ies) refused (${result.replyErrors[0]})`);
+            }
+        } catch (e) {
+            errors.push(`${pr.repo}#${pr.number}: ${e.message}`);
+        }
+    }
+    const orphans = replies.filter((r) => !data.prs.some((pr) => pr.threads?.some((t) => t.id === r.id)));
+    if (orphans.length) {
+        errors.push(`${orphans.length} reply(ies) to a thread no longer open were skipped`);
+    }
+    const skipped = selected.filter((f) => !data.prs.some((p) => p.state === 'open' && p.repo === f.repo && p.number === f.number));
+    if (skipped.length) {
+        errors.push(`${skipped.length} finding(s) on a PR that is not open or not part of the task were skipped`);
+    }
+    const memo = taskReviewMemo();
+    await context.globalState.update(TASK_REVIEW_KEY, {
+        ...memo, posted: { ...memo.posted, [data.task.id]: [...(memo.posted[data.task.id] || []), ...done] },
+    });
+    setCardState('taskReview', { drafting: false });
+    await refreshCard('taskReview');
+    if (errors.length) {
+        vscode.window.showErrorMessage(`Work Dashboard: ${errors.join('; ')}`);
+    }
+    if (drafted.length && !single) {
+        // A PR can appear twice: once for the draft changes, once for the new comments.
+        const byPr = new Map();
+        for (const d of drafted) {
+            const key = `${d.pr.repo}#${d.pr.number}`;
+            const sum = byPr.get(key) || { anchored: 0, inBody: 0, replied: 0, pendingApplied: 0 };
+            sum.anchored += d.anchored;
+            sum.inBody += d.inBody;
+            sum.replied += d.replied.length;
+            sum.pendingApplied += d.pendingApplied || 0;
+            byPr.set(key, sum);
+        }
+        const lines = [...byPr.entries()].map(([key, { anchored, inBody, replied, pendingApplied }]) => [
+            `${key}: ${anchored} line comment(s)`,
+            inBody ? `${inBody} in the review body` : '',
+            replied ? `${replied} reply(ies)` : '',
+            pendingApplied ? `${pendingApplied} existing draft(s) updated or deleted` : '',
+        ].filter(Boolean).join(', '));
+        const open = byPr.size === 1 ? 'Open on GitHub' : null;
+        const answer = await vscode.window.showInformationMessage(
+            `Work Dashboard: draft review saved, not submitted (${lines.join('; ')}).`, ...(open ? [open] : []));
+        if (answer === open) {
+            vscode.env.openExternal(vscode.Uri.parse(`${drafted[0].pr.url}/files`));
+        }
+    }
+}
+
+/** Reload the findings when Claude writes them, without refetching the rest. */
+let findingsWatcher = null;
+
+function watchFindings() {
+    fs.mkdirSync(reviewsDir(), { recursive: true });
+    let timeout = null;
+    findingsWatcher = fs.watch(reviewsDir(), () => {
+        clearTimeout(timeout);
+        timeout = setTimeout(async () => {
+            const data = state.taskReview.data;
+            if (!data?.task) return;
+            const session = await getSession(false);
+            const review = session
+                ? await loadFindings(session.accessToken, data.task.id, data.prs)
+                : readFindings(context.globalStorageUri.fsPath, data.task.id, taskReviewMemo().posted[data.task.id] || []);
+            // The card may have moved on (another task, a refresh) while GitHub answered.
+            const current = state.taskReview.data;
+            if (current?.task?.id !== data.task.id) return;
+            setCardState('taskReview', { data: { ...current, review } });
+        }, 300);
+    });
+    return { dispose: () => { clearTimeout(timeout); findingsWatcher.close(); } };
+}
+
 const CARDS = {
     git: fetchGitCard,
+    taskReview: fetchTaskReviewCard,
     tasks: async (cfg) => {
-        const apiKey = await getApiKey();
-        if (!apiKey) {
-            throw new CardError('No Odoo API key set.', 'setApiKey', 'Set API key…');
-        }
-        const client = new OdooClient({ url: cfg.get('odoo.url'), database: cfg.get('odoo.database'), apiKey });
+        const client = await odooClient(cfg);
         try {
             return await fetchTasks(client, cfg);
         } catch (e) {
@@ -212,7 +584,7 @@ async function setApiKey() {
     });
     if (key) {
         await context.secrets.store(SECRET_API_KEY, key.trim());
-        await refreshCard('tasks');
+        await Promise.all([refreshCard('tasks'), refreshCard('taskReview')]);
     }
 }
 
@@ -354,6 +726,19 @@ async function fixCommentsWithClaude(repoName) {
     }));
 }
 
+/** Claude Code tab to analyze the failing builds of the runbot batch, all of them or the one given. */
+async function fixRunbotWithClaude(buildId) {
+    const data = state.git.data;
+    const runbot = data?.runbot;
+    const failing = (runbot?.builds || []).filter((b) => ['ko', 'warn', 'killed'].includes(b.state)
+        && (!buildId || b.id === buildId));
+    if (!failing.length) {
+        vscode.window.showInformationMessage('Work Dashboard: no failing runbot build.');
+        return;
+    }
+    await openClaude(runbotPrompt({ runbot, builds: failing, root: data.root, branch: data.branch }));
+}
+
 async function resolveThread(threadId) {
     try {
         await resolveReviewThread(threadId);
@@ -369,19 +754,6 @@ async function resolveThread(threadId) {
             .map(([key, list]) => [key, list.map((t) => (t.id === threadId ? { ...t, resolved: true } : t))]));
         setCardState('git', { data: { ...data, threads } });
     }
-}
-
-const LOCAL_REPOS = { 'odoo/odoo': 'odoo', 'odoo/enterprise': 'enterprise', 'odoo/upgrade': 'upgrade' };
-
-async function reviewWithClaude(prId) {
-    const data = state.reviews.data;
-    const pr = data && [...data.direct.items, ...(data.team?.items || [])].find((p) => p.id === prId);
-    if (!pr) {
-        return;
-    }
-    const local = LOCAL_REPOS[pr.repo];
-    const cwd = local && path.join(expandHome(config().get('git.root') || '~'), local);
-    await openClaude(reviewPrompt({ pr, cwd }));
 }
 
 async function openRepoFile(repo, file, line) {
@@ -463,11 +835,39 @@ function setupPanel(newPanel) {
             case 'fixComments':
                 fixCommentsWithClaude(message.repo);
                 break;
+            case 'fixRunbot':
+                fixRunbotWithClaude(message.buildId);
+                break;
+            case 'openTaskReview':
+                openTaskReview(String(message.query));
+                break;
+            case 'searchTaskForPr':
+                searchTaskForPr();
+                break;
+            case 'closeTaskReview':
+                closeTaskReview(typeof message.taskId === 'string' ? message.taskId : Number(message.taskId));
+                break;
+            case 'reviewTask':
+                reviewTaskWithClaude();
+                break;
+            case 'copyText':
+                vscode.env.clipboard.writeText(String(message.text ?? ''))
+                    .then(() => vscode.window.setStatusBarMessage('Work Dashboard: comment copied', 2000));
+                break;
+            case 'askClaudeComment':
+                askClaudeAboutComment(String(message.key));
+                break;
+            case 'resolveTaskThreads':
+                resolveTaskThreads(Array.isArray(message.ids) ? message.ids.map(String) : []);
+                break;
+            case 'draftTaskReview':
+                draftTaskReview(Array.isArray(message.keys) ? message.keys : []);
+                break;
+            case 'postFinding':
+                draftTaskReview([String(message.key)], { single: true });
+                break;
             case 'resolveThread':
                 resolveThread(message.id);
-                break;
-            case 'reviewPr':
-                reviewWithClaude(message.id);
                 break;
             case 'openFile':
                 openRepoFile(message.repo, message.path, message.line);
@@ -509,7 +909,7 @@ function renderHtml(webview, media) {
 <head>
     <meta charset="UTF-8">
     <meta http-equiv="Content-Security-Policy"
-          content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
+          content="default-src 'none'; img-src data:; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="stylesheet" href="${asset('dashboard.css')}">
     <title>Work Dashboard</title>
@@ -518,8 +918,12 @@ function renderHtml(webview, media) {
     <main class="grid">
         ${cardHtml('git', 'Current Dev', 'wide')}
         ${cardHtml('tasks', 'My Tasks')}
-        ${cardHtml('reviews', 'Review Requests')}
+        <div class="stack">
+            ${cardHtml('taskReview', 'Task Review')}
+            ${cardHtml('reviews', 'Review Requests')}
+        </div>
     </main>
+    <script nonce="${nonce}" src="${asset('markdown.js')}"></script>
     <script nonce="${nonce}" src="${asset('dashboard.js')}"></script>
 </body>
 </html>`;
@@ -567,6 +971,14 @@ function activate(ctx) {
             },
         }),
         vscode.commands.registerCommand('workDashboard.refresh', refresh),
+        vscode.commands.registerCommand('workDashboard.reviewTask', async () => {
+            const query = await vscode.window.showInputBox({ title: 'Review a task', prompt: 'Task id, odoo.com task link or GitHub PR link' });
+            if (query) {
+                await openPanel();
+                await openTaskReview(query);
+            }
+        }),
+        watchFindings(),
         vscode.commands.registerCommand('workDashboard.setApiKey', setApiKey),
         vscode.commands.registerCommand('workDashboard.githubSignIn', githubSignIn),
         vscode.commands.registerCommand('workDashboard.clearApiKey', async () => {
@@ -577,6 +989,7 @@ function activate(ctx) {
         vscode.authentication.onDidChangeSessions((event) => {
             if (event.provider.id === 'github') {
                 refreshCard('reviews');
+                refreshCard('taskReview');
                 refreshCard('git', { fetch: false });
             }
         }),

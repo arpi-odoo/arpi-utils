@@ -35,6 +35,17 @@ class TestCallTrainer(TransactionCase):
         } for name, aliases in [('Box', False), ('Bot', False), ('Mid Door', 'Middle Door, MD'), ('Top', False)]])
         cls.box, cls.bot, cls.mid_door, cls.top = cls.calls
 
+    def test_training_image(self):
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.effect_noise((1920, 1080), 64).convert('RGB').save(buffer, 'PNG')
+        call_image = self.env['eva.map.call.image'].create({'call_id': self.box.id, 'image': BinaryBytes(buffer.getvalue())})
+        light, original = bytes(call_image.image_training), bytes(call_image.image)
+        training_image = Image.open(io.BytesIO(light))
+        self.assertEqual(training_image.format, 'JPEG')
+        self.assertEqual(training_image.size, (1280, 720))
+        self.assertLess(len(light), len(original))
+
     def test_normalize_and_distance(self):
         self.assertEqual(normalize_call(' Mid-Dóor '), 'middoor')
         self.assertEqual(typo_distance('top', 'tpo'), 1)

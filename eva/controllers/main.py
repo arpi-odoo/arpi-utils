@@ -39,7 +39,8 @@ class EvaWebsite(http.Controller):
         if not 1 <= round_number <= min(reached, len(rounds)):
             return request.not_found()
         image = rounds[round_number - 1].image_id
-        stream = request.env['ir.binary']._get_image_stream_from(image, 'image', filename='call')
+        field = 'image_training' if image.image_training else 'image'
+        stream = request.env['ir.binary']._get_image_stream_from(image, field, filename='call')
         return stream.get_response(content_security_policy=None)
 
     @http.route('/eva/call_trainer/<int:training_id>/image/<string:token>', type='http', auth='user')
@@ -56,7 +57,8 @@ class EvaWebsite(http.Controller):
         ), None)
         if not image:
             return request.not_found()
-        stream = request.env['ir.binary']._get_image_stream_from(image, 'image', filename='call')
+        field = 'image_training' if image.image_training else 'image'
+        stream = request.env['ir.binary']._get_image_stream_from(image, field, filename='call')
         # The URL is unique to this training and image: let the browser keep it.
         stream.max_age = 24 * 3600
         return stream.get_response(content_security_policy=None)

@@ -2,6 +2,11 @@ import re
 import unicodedata
 
 from odoo import api, fields, models
+from odoo.tools import BinaryBytes
+from odoo.tools.image import image_process
+
+TRAINING_IMAGE_SIZE = 1280
+TRAINING_IMAGE_QUALITY = 80
 
 
 def normalize_call(text):
@@ -125,3 +130,17 @@ class EvaMapCallImage(models.Model):
     map_id = fields.Many2one(related='call_id.map_id', store=True)
     image = fields.Image(required=True, max_width=1920, max_height=1920)
     image_512 = fields.Image('Thumbnail', related='image', max_width=512, max_height=512, store=True)
+    # Lighter copy shown in the Call Trainer, where all the images of a map are
+    # preloaded: still sharp in the trainer's stage (at most 640px high, also
+    # on high-density screens), but a fraction of the original's weight.
+    image_training = fields.Image('Training Image', compute='_compute_image_training', store=True)
+
+    @api.depends('image')
+    def _compute_image_training(self):
+        for record in self:
+            image = image_process(
+                record.image, size=(TRAINING_IMAGE_SIZE, TRAINING_IMAGE_SIZE),
+                quality=TRAINING_IMAGE_QUALITY, output_format='JPEG',
+            )
+            # Unprocessable images (e.g. WebP) come back as they are.
+            record.image_training = BinaryBytes(image, 'call.jpg') if isinstance(image, bytes) else image

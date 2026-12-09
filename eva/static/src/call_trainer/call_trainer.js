@@ -23,6 +23,72 @@ const TRAINING_MODEL = "eva.call.training";
 const PARTICIPANT_MODEL = "eva.call.training.participant";
 
 /**
+ * Bundles of all the trainer images of a map, by (versioned) URL, shared by
+ * the whole page: each is downloaded once, in a single request, and its
+ * images are then shown from memory. A bundle is
+ * ``{ promise, urls, loaded, total, listeners }`` where ``urls`` maps image
+ * keys to in-memory blob URLs once ready.
+ */
+const imageBundles = new Map();
+
+function loadImageBundle(url) {
+    let bundle = imageBundles.get(url);
+    if (!bundle) {
+        bundle = { urls: null, loaded: 0, total: 0, images: [], listeners: new Set() };
+        const notify = () => bundle.listeners.forEach((listener) => listener());
+        bundle.promise = fetchImageBundle(url, bundle, notify)
+            .catch(() => {
+                // Rounds then fall back to loading their image on their own;
+                // try the bundle again next time.
+                imageBundles.delete(url);
+                bundle.urls = {};
+            })
+            .finally(notify);
+        imageBundles.set(url, bundle);
+    }
+    return bundle;
+}
+
+/**
+ * Download a bundle (see ``/eva/call_trainer/<map>/images``), reporting its
+ * progress, and turn it into decoded in-memory images.
+ */
+async function fetchImageBundle(url, bundle, notify) {
+    const response = await browser.fetch(url);
+    if (!response.ok) {
+        throw new Error(`Could not load the images (${response.status})`);
+    }
+    bundle.total = Number(response.headers.get("Content-Length")) || 0;
+    const reader = response.body.getReader();
+    const chunks = [];
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        chunks.push(chunk.value);
+        bundle.loaded += chunk.value.length;
+        notify();
+    }
+    const data = new Uint8Array(bundle.loaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+        data.set(chunk, offset);
+        offset += chunk.length;
+    }
+
+    const headerLength = new DataView(data.buffer).getUint32(0);
+    const header = JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + headerLength)));
+    offset = 4 + headerLength;
+    const urls = {};
+    for (const [key, mimetype, size] of header) {
+        urls[key] = URL.createObjectURL(new Blob([data.subarray(offset, offset + size)], { type: mimetype }));
+        offset += size;
+    }
+    // Decode them now rather than when shown, and keep them referenced so
+    // that they stay decoded.
+    bundle.images = Object.values(urls).map((src) => Object.assign(new Image(), { src }));
+    await Promise.all(bundle.images.map((image) => image.decode().catch(() => {})));
+    bundle.urls = urls;
+}
+
+/**
  * Call Trainer: shows a random image of a map's spot and asks for its call
  * name. Screens: "home" (settings, open lobbies, history), "lobby" (waiting
  * for players), "countdown" / "round" / "feedback" (playing), "results".
@@ -55,10 +121,9 @@ export class CallTrainer extends Component {
         this.livePollTimer = null;
         this.livePolling = false;
         this.focusAnswer = false;
-        // Preloaded round images by URL, kept referenced so that the browser
-        // keeps them decoded in memory and every round shows instantly. The
-        // values are promises settled once the image is loaded (or failed).
-        this.preloadedImages = new Map();
+        // URL of the image bundle of the current map (see loadImageBundle).
+        this.imagesUrl = false;
+        this.stopWatchingImages = () => {};
 
         this.state = proxy({
             screen: "loading",
@@ -71,7 +136,7 @@ export class CallTrainer extends Component {
             feedback: null,
             timeLeft: 0,
             countdown: 0,
-            preload: { loaded: 0, total: 0 },
+            images: { ready: false, urls: {}, loaded: 0, total: 0 },
             busy: false,
         });
 
@@ -126,6 +191,7 @@ export class CallTrainer extends Component {
             this.stopTimers();
             browser.clearTimeout(this.refreshTimeout);
             browser.clearInterval(this.livePollTimer);
+            this.stopWatchingImages();
         });
     }
 
@@ -243,6 +309,8 @@ export class CallTrainer extends Component {
         this.props.updateActionState?.({ resId: false });
         if (this.mapId) {
             this.state.home = await this.orm.call(TRAINING_MODEL, "get_trainer_home", [this.mapId]);
+            // Load the images right away, so that a training can start at once.
+            this.loadImages(this.state.home.images_url);
             this.channel = this.state.home.channel;
             this.busService.addChannel(this.channel);
         } else {
@@ -260,8 +328,6 @@ export class CallTrainer extends Component {
     async openTraining(trainingId, { initial = false } = {}) {
         this.stopTimers();
         this.leaveChannel();
-        this.preloadedImages.clear();
-        this.state.preload = { loaded: 0, total: 0 };
         this.trainingId = trainingId;
         this.props.updateActionState?.({ resId: trainingId });
         try {
@@ -305,6 +371,7 @@ export class CallTrainer extends Component {
         const home = await this.orm.silent.call(TRAINING_MODEL, "get_trainer_home", [mapId]);
         if (this.state.screen === "home" && this.mapId === mapId) {
             this.state.home = home;
+            this.loadImages(home.images_url);
         }
     }
 
@@ -345,36 +412,57 @@ export class CallTrainer extends Component {
             return; // Navigated away meanwhile.
         }
         this.state.training = training;
-        this.preloadImages(training.image_urls);
+        this.loadImages(training.images_url);
         this.syncScreen(previousState);
     }
 
     /**
-     * Load all the images of the map (the server gives them all, not only the
-     * drawn ones, so that nothing is revealed) before the rounds need them,
-     * so that the timer never runs while an image is still loading.
+     * Load all the images of the map (all of them, not only the drawn ones,
+     * so that nothing is revealed) in a single request, before the rounds
+     * need them, so that the timer never runs while an image is loading.
      */
-    preloadImages(urls = []) {
-        for (const url of urls) {
-            if (!this.preloadedImages.has(url)) {
-                const image = new Image();
-                image.src = url;
-                // A broken image must not block the training: it just won't
-                // be instant.
-                const loaded = image.decode().catch(() => {}).then(() => {
-                    if (this.preloadedImages.get(url) === loaded) {
-                        this.state.preload.loaded++; // Not from a previous training.
-                    }
-                    return image;
-                });
-                this.preloadedImages.set(url, loaded);
-                this.state.preload.total++;
-            }
+    loadImages(url) {
+        if (url === this.imagesUrl) {
+            return;
         }
+        this.stopWatchingImages();
+        this.imagesUrl = url;
+        if (!url) {
+            this.state.images = { ready: true, urls: {}, loaded: 0, total: 0 };
+            this.stopWatchingImages = () => {};
+            return;
+        }
+        const bundle = loadImageBundle(url);
+        const update = () => {
+            this.state.images = {
+                ready: Boolean(bundle.urls),
+                urls: bundle.urls || {},
+                loaded: bundle.loaded,
+                total: bundle.total,
+            };
+        };
+        bundle.listeners.add(update);
+        this.stopWatchingImages = () => bundle.listeners.delete(update);
+        update();
     }
 
-    get isPreloading() {
-        return this.state.preload.loaded < this.state.preload.total;
+    async waitForImages() {
+        await imageBundles.get(this.imagesUrl)?.promise;
+    }
+
+    get isLoadingImages() {
+        return Boolean(this.imagesUrl) && !this.state.images.ready;
+    }
+
+    get imagesProgress() {
+        const { loaded, total } = this.state.images;
+        return total ? Math.min(100, Math.floor((100 * loaded) / total)) : 0;
+    }
+
+    /** In-memory image if in the bundle, else loaded on its own. */
+    imageSrc(key) {
+        const mapId = this.training?.map.id || this.mapId;
+        return this.state.images.urls[key] || `/eva/call_trainer/${mapId}/image/${key}`;
     }
 
     syncScreen(previousState) {
@@ -471,7 +559,7 @@ export class CallTrainer extends Component {
         // The countdown only starts once every image is loaded, so that no
         // round's timer runs while its image is still loading.
         const trainingId = this.trainingId;
-        await Promise.all(this.preloadedImages.values());
+        await this.waitForImages();
         if (this.state.screen !== "countdown" || this.trainingId !== trainingId || this.countdownTimer) {
             return; // Left (or restarted) meanwhile.
         }

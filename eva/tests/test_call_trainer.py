@@ -207,32 +207,43 @@ class TestCallTrainerTour(HttpCase):
         })
         self.start_tour(f'/odoo/action-eva.action_eva_map/{game_map.id}', 'eva_call_trainer_solo', login='admin')
 
-    def test_preloaded_images(self):
-        game_map = self.env['eva.map'].create({'name': 'Preload Map'})
+    def test_images_bundle(self):
+        game_map = self.env['eva.map'].create({'name': 'Bundle Map'})
         calls = self.env['eva.map.call'].create([{
             'map_id': game_map.id,
             'name': name,
             'image_ids': [(0, 0, {'image': _image()}), (0, 0, {'image': _image()})],
         } for name in ['Box', 'Top']])
-        user = new_test_user(self.env, 'eva_ct_preload', password='eva_ct_preload', groups='base.group_user')
-        other = new_test_user(self.env, 'eva_ct_other', password='eva_ct_other', groups='base.group_user')
+        new_test_user(self.env, 'eva_ct_bundle', password='eva_ct_bundle', groups='base.group_user')
+        user = self.env['res.users'].search([('login', '=', 'eva_ct_bundle')])
         Training = self.env['eva.call.training'].with_user(user)
+        home = Training.get_trainer_home(game_map.id)
         training = Training.browse(Training.create_training(game_map.id, 3, 1, 10, solo=True))
+        bundle_url = training.get_trainer_state()['images_url']
+        self.assertEqual(bundle_url, home['images_url'])
 
-        # All the images of the map are given to preload, not only the drawn ones.
-        urls = training.get_trainer_state()['image_urls']
-        self.assertEqual(len(urls), len(calls.image_ids))
+        self.authenticate('eva_ct_bundle', 'eva_ct_bundle')
+        response = self.url_open(bundle_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('immutable', response.headers['Cache-Control'])
+        # All the images of the map, in a single response.
+        body = response.content
+        header_length = int.from_bytes(body[:4], 'big')
+        header = json.loads(body[4:4 + header_length])
+        self.assertEqual(len(header), len(calls.image_ids))
+        self.assertEqual(len(body), 4 + header_length + sum(size for _key, _mimetype, size in header))
+        keys = [key for key, _mimetype, _size in header]
         # The round's image is one of them, so it's already loaded.
-        round_url = training.participant_ids.get_current_round()['image_url']
-        self.assertIn(round_url, urls)
+        self.assertIn(training.participant_ids.get_current_round()['image_key'], keys)
 
-        self.authenticate('eva_ct_preload', 'eva_ct_preload')
-        for url in urls:
-            self.assertEqual(self.url_open(url).status_code, 200)
-        self.assertEqual(self.url_open(f'/eva/call_trainer/{training.id}/image/nope').status_code, 404)
-        # Only the players of the training can see them.
-        self.authenticate('eva_ct_other', 'eva_ct_other')
-        self.assertEqual(self.url_open(urls[0]).status_code, 404)
+        # Images can also be loaded on their own, by key.
+        self.assertEqual(self.url_open(f'/eva/call_trainer/{game_map.id}/image/{keys[0]}').status_code, 200)
+        self.assertEqual(self.url_open(f'/eva/call_trainer/{game_map.id}/image/nope').status_code, 404)
+        self.assertEqual(self.url_open(f'/eva/call_trainer/{game_map.id + 1000}/images').status_code, 404)
+
+        # Changing an image changes the URL, so that the cached bundle isn't reused.
+        calls.image_ids[0].image = _image()
+        self.assertNotEqual(training.get_trainer_state()['images_url'], bundle_url)
 
 
 @tagged('post_install', '-at_install')

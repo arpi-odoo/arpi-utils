@@ -3,7 +3,7 @@ import time
 
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
-from odoo.tools import SQL, hmac
+from odoo.tools import SQL
 
 # Tolerance on the per-round time limit, to absorb network latency between the
 # moment the player hits Enter and the moment the server receives the answer.
@@ -111,29 +111,6 @@ class EvaCallTraining(models.Model):
     @api.model
     def _get_playable_calls(self, map_id):
         return self.env['eva.map.call'].search([('map_id', '=', map_id), ('image_ids', '!=', False)])
-
-    def _get_trainer_images(self):
-        """Images that can show up in this training: those of the map's
-        playable calls, plus the ones already drawn (in case a call was
-        changed since)."""
-        self.ensure_one()
-        return self._get_playable_calls(self.map_id.id).image_ids | self.round_ids.image_id
-
-    def _get_image_token(self, image):
-        return hmac(self.env(su=True), 'eva-call-trainer-image', (self.id, image.id))
-
-    def _get_image_url(self, image):
-        """Opaque URL of an image for this training, which doesn't tell which
-        call it belongs to. The same URL is used to preload all the images of
-        the map and to show a round's image, so that the latter is instant."""
-        return f'/eva/call_trainer/{self.id}/image/{self._get_image_token(image)}'
-
-    def _get_preload_image_urls(self):
-        """All the images of the map, in random order: preloading them reveals
-        nothing about the rounds that were drawn."""
-        urls = [self._get_image_url(image) for image in self._get_trainer_images()]
-        random.shuffle(urls)
-        return urls
 
     def _generate_rounds(self):
         """Draw a random call for each round, with a random image of it.
@@ -317,10 +294,8 @@ class EvaCallTraining(models.Model):
                 'rank': ranks[p.id],
             } for p in participants],
             'me': False,
-            'image_urls': [],
+            'images_url': self.env['eva.map.call.image']._get_trainer_bundle_url(self.map_id.id),
         }
-        if me and me.state != 'finished' and self.state in ('lobby', 'running'):
-            state['image_urls'] = self.sudo()._get_preload_image_urls()
         if me:
             state['me'] = {
                 'id': me.id,
@@ -338,7 +313,7 @@ class EvaCallTraining(models.Model):
                     'result': answer.result,
                     'points': answer.points,
                     'response_time': answer.response_time,
-                    'image_url': me._get_image_url(answer.round_number),
+                    'image_key': answer.sudo().image_id._get_trainer_key() if answer.sudo().image_id else False,
                 } for answer in me.answer_ids.sorted('round_number')]
         return state
 
@@ -367,6 +342,7 @@ class EvaCallTraining(models.Model):
             'channel': f'eva.call.trainer.map_{game_map.id}',
             'call_count': len(calls),
             'image_count': sum(calls.mapped('image_count')),
+            'images_url': self.env['eva.map.call.image']._get_trainer_bundle_url(map_id),
             'open_trainings': [{
                 'id': training.id,
                 'state': training.state,
@@ -474,9 +450,6 @@ class EvaCallTrainingParticipant(models.Model):
                 previous_key, previous_rank = key, rank
         return ranks
 
-    def _get_image_url(self, round_number):
-        return f'/eva/call_trainer/{self.id}/{round_number}/image'
-
     def _check_is_me(self):
         self.ensure_one()
         if self.user_id != self.env.user:
@@ -549,7 +522,7 @@ class EvaCallTrainingParticipant(models.Model):
         current_round = training.round_ids.sorted('sequence')[round_number - 1]
         return {
             'round_number': round_number,
-            'image_url': training._get_image_url(current_round.image_id),
+            'image_key': current_round.image_id._get_trainer_key(),
             'time_left': max(0, training.time_per_round - (now - participant.round_started_at)),
         }
 

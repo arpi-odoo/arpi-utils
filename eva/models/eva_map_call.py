@@ -1,8 +1,9 @@
+import hashlib
 import re
 import unicodedata
 
 from odoo import api, fields, models
-from odoo.tools import BinaryBytes
+from odoo.tools import BinaryBytes, hmac
 from odoo.tools.image import image_process
 
 TRAINING_IMAGE_SIZE = 1280
@@ -144,3 +145,30 @@ class EvaMapCallImage(models.Model):
             )
             # Unprocessable images (e.g. WebP) come back as they are.
             record.image_training = BinaryBytes(image, 'call.jpg') if isinstance(image, bytes) else image
+
+    def _get_trainer_key(self):
+        """Opaque identifier of the image in the Call Trainer, which doesn't
+        tell which call it belongs to."""
+        self.ensure_one()
+        return hmac(self.env(su=True), 'eva-call-trainer-image', self.id)[:24]
+
+    def _get_trainer_content(self):
+        self.ensure_one()
+        return self.image_training or self.image
+
+    @api.model
+    def _get_trainer_bundle_images(self, map_id):
+        """All the images of the playable calls of a map: the Call Trainer
+        loads them in one go, which reveals nothing about the drawn rounds."""
+        return self.env['eva.call.training']._get_playable_calls(map_id).image_ids
+
+    @api.model
+    def _get_trainer_bundle_url(self, map_id):
+        """URL of all the images of a map in one response. It changes with
+        the images, so that the browser can keep it for good."""
+        images = self.sudo()._get_trainer_bundle_images(map_id)
+        if not images:
+            return False
+        checksums = [(image.id, content.checksum if (content := image._get_trainer_content()) else '') for image in images]
+        version = hashlib.sha1(repr(checksums).encode()).hexdigest()[:16]
+        return f'/eva/call_trainer/{map_id}/images?v={version}'

@@ -24,7 +24,8 @@ registry.category("web_tour.tours").add("eva_call_trainer_solo", {
             trigger: ".o_eva_call_trainer_countdown",
         },
         {
-            trigger: ".o_eva_call_trainer_image",
+            content: "The round's image comes from the preloaded bundle, from memory",
+            trigger: ".o_eva_call_trainer_image[src^='blob:']",
         },
         {
             trigger: ".o_eva_call_trainer input:enabled",

@@ -1,3 +1,5 @@
+import json
+
 from odoo import http
 from odoo.http import request
 from odoo.tools import consteq
@@ -27,38 +29,51 @@ class EvaWebsite(http.Controller):
             ('Content-Length', len(content)),
         ])
 
-    @http.route('/eva/call_trainer/<int:participant_id>/<int:round_number>/image', type='http', auth='user')
-    def eva_call_trainer_image(self, participant_id, round_number, **kwargs):
-        """Serve a Call Trainer round's image to its player only, and only once
-        that round has been reached, without exposing which call it belongs to."""
-        participant = request.env['eva.call.training.participant'].sudo().browse(participant_id)
-        if not participant.exists() or participant.user_id != request.env.user:
-            return request.not_found()
-        reached = participant.answered_count + (1 if participant.state == 'playing' else 0)
-        rounds = participant.training_id.round_ids.sorted('sequence')
-        if not 1 <= round_number <= min(reached, len(rounds)):
-            return request.not_found()
-        image = rounds[round_number - 1].image_id
-        field = 'image_training' if image.image_training else 'image'
-        stream = request.env['ir.binary']._get_image_stream_from(image, field, filename='call')
-        return stream.get_response(content_security_policy=None)
+    def _get_trainer_map(self, map_id):
+        """The map, if the user may train on it (i.e. read it)."""
+        game_map = request.env['eva.map'].browse(map_id).exists()
+        if not game_map or not game_map.has_access('read'):
+            return None
+        return game_map
 
-    @http.route('/eva/call_trainer/<int:training_id>/image/<string:token>', type='http', auth='user')
-    def eva_call_trainer_training_image(self, training_id, token, **kwargs):
-        """Serve one of the images of a Call Trainer's map to its players, under
-        an opaque URL that doesn't tell which call it belongs to. All of them are
-        preloaded when the training starts, so that the rounds show instantly."""
-        training = request.env['eva.call.training'].sudo().browse(training_id)
-        if not training.exists() or request.env.user not in training.participant_ids.user_id:
+    @http.route('/eva/call_trainer/<int:map_id>/images', type='http', auth='user')
+    def eva_call_trainer_images(self, map_id, **kwargs):
+        """All the Call Trainer images of a map in a single response, so that
+        a training never waits for an image, at the cost of a single request.
+
+        Body: a 4-byte big-endian length, a JSON header of that length listing
+        ``[key, mimetype, size]`` for each image, then the images' bytes one
+        after the other in the same order. The URL is versioned (``v``) with
+        the images, hence cached for long."""
+        if not self._get_trainer_map(map_id):
             return request.not_found()
-        image = next((
-            image for image in training._get_trainer_images()
-            if consteq(training._get_image_token(image), token)
-        ), None)
+        images = request.env['eva.map.call.image'].sudo()._get_trainer_bundle_images(map_id)
+        header, contents = [], []
+        for image in images:
+            content = image._get_trainer_content()
+            if not content:
+                continue
+            header.append([image._get_trainer_key(), content.mimetype, content.size])
+            contents.append(content.content)
+        header = json.dumps(header).encode()
+        body = b''.join([len(header).to_bytes(4, 'big'), header, *contents])
+        return request.make_response(body, [
+            ('Content-Type', 'application/octet-stream'),
+            ('Content-Length', str(len(body))),
+            ('Cache-Control', 'private, max-age=31536000, immutable'),
+        ])
+
+    @http.route('/eva/call_trainer/<int:map_id>/image/<string:key>', type='http', auth='user')
+    def eva_call_trainer_image(self, map_id, key, **kwargs):
+        """One image by its key, for the few not in the bundle (e.g. from a
+        call archived since) or if the bundle could not be loaded."""
+        if not self._get_trainer_map(map_id):
+            return request.not_found()
+        images = request.env['eva.map.call.image'].sudo().with_context(active_test=False).search([('map_id', '=', map_id)])
+        image = next((image for image in images if consteq(image._get_trainer_key(), key)), None)
         if not image:
             return request.not_found()
         field = 'image_training' if image.image_training else 'image'
         stream = request.env['ir.binary']._get_image_stream_from(image, field, filename='call')
-        # The URL is unique to this training and image: let the browser keep it.
         stream.max_age = 24 * 3600
         return stream.get_response(content_security_policy=None)

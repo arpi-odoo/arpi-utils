@@ -226,9 +226,9 @@
 
                 <div class="o_eva_call_trainer_stage position-relative rounded overflow-hidden bg-black d-flex align-items-center justify-content-center">
                     <t t-if="this.state.screen === 'countdown'">
-                        <div t-if="this.isPreloading" class="o_eva_call_trainer_preloading text-center text-white">
+                        <div t-if="this.isLoadingImages" class="o_eva_call_trainer_preloading text-center text-white">
                             <div class="text-uppercase opacity-75">Loading images</div>
-                            <div class="fs-1 fw-bold"><t t-out="this.state.preload.loaded"/> / <t t-out="this.state.preload.total"/></div>
+                            <div class="fs-1 fw-bold"><t t-out="this.imagesProgress"/>%</div>
                         </div>
                         <div t-else="" class="text-center text-white">
                             <div class="text-uppercase opacity-75">Get ready</div>
@@ -236,7 +236,7 @@
                         </div>
                     </t>
                     <t t-elif="this.state.round">
-                        <img class="o_eva_call_trainer_image" t-att-src="this.state.round.image_url" alt="Which call is this?"/>
+                        <img class="o_eva_call_trainer_image" t-att-src="this.imageSrc(this.state.round.image_key)" alt="Which call is this?"/>
                         <t t-set="feedback" t-value="this.state.feedback"/>
                         <div t-if="this.state.screen === 'feedback'"
                              t-attf-class="o_eva_call_trainer_feedback position-absolute bottom-0 start-0 w-100 p-3 text-center text-white {{ feedback.result === 'correct' ? 'bg-success' : 'bg-danger' }}">
@@ -353,7 +353,7 @@
             <div class="row g-3">
                 <div t-foreach="this.myAnswers" t-as="answer" t-key="answer.round_number" class="col-6 col-md-4 col-lg-3">
                     <div t-attf-class="card h-100 border-2 {{ answer.result === 'correct' ? 'border-success' : 'border-danger' }}">
-                        <img class="card-img-top o_eva_call_trainer_thumb" t-att-src="answer.image_url" alt=""/>
+                        <img t-if="answer.image_key" class="card-img-top o_eva_call_trainer_thumb" t-att-src="this.imageSrc(answer.image_key)" alt=""/>
                         <div class="card-body p-2">
                             <div class="d-flex">
                                 <strong class="me-auto" t-out="answer.call"/>

@@ -41,3 +41,22 @@ class EvaWebsite(http.Controller):
         image = rounds[round_number - 1].image_id
         stream = request.env['ir.binary']._get_image_stream_from(image, 'image', filename='call')
         return stream.get_response(content_security_policy=None)
+
+    @http.route('/eva/call_trainer/<int:training_id>/image/<string:token>', type='http', auth='user')
+    def eva_call_trainer_training_image(self, training_id, token, **kwargs):
+        """Serve one of the images of a Call Trainer's map to its players, under
+        an opaque URL that doesn't tell which call it belongs to. All of them are
+        preloaded when the training starts, so that the rounds show instantly."""
+        training = request.env['eva.call.training'].sudo().browse(training_id)
+        if not training.exists() or request.env.user not in training.participant_ids.user_id:
+            return request.not_found()
+        image = next((
+            image for image in training._get_trainer_images()
+            if consteq(training._get_image_token(image), token)
+        ), None)
+        if not image:
+            return request.not_found()
+        stream = request.env['ir.binary']._get_image_stream_from(image, 'image', filename='call')
+        # The URL is unique to this training and image: let the browser keep it.
+        stream.max_age = 24 * 3600
+        return stream.get_response(content_security_policy=None)

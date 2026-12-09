@@ -196,6 +196,33 @@ class TestCallTrainerTour(HttpCase):
         })
         self.start_tour(f'/odoo/action-eva.action_eva_map/{game_map.id}', 'eva_call_trainer_solo', login='admin')
 
+    def test_preloaded_images(self):
+        game_map = self.env['eva.map'].create({'name': 'Preload Map'})
+        calls = self.env['eva.map.call'].create([{
+            'map_id': game_map.id,
+            'name': name,
+            'image_ids': [(0, 0, {'image': _image()}), (0, 0, {'image': _image()})],
+        } for name in ['Box', 'Top']])
+        user = new_test_user(self.env, 'eva_ct_preload', password='eva_ct_preload', groups='base.group_user')
+        other = new_test_user(self.env, 'eva_ct_other', password='eva_ct_other', groups='base.group_user')
+        Training = self.env['eva.call.training'].with_user(user)
+        training = Training.browse(Training.create_training(game_map.id, 3, 1, 10, solo=True))
+
+        # All the images of the map are given to preload, not only the drawn ones.
+        urls = training.get_trainer_state()['image_urls']
+        self.assertEqual(len(urls), len(calls.image_ids))
+        # The round's image is one of them, so it's already loaded.
+        round_url = training.participant_ids.get_current_round()['image_url']
+        self.assertIn(round_url, urls)
+
+        self.authenticate('eva_ct_preload', 'eva_ct_preload')
+        for url in urls:
+            self.assertEqual(self.url_open(url).status_code, 200)
+        self.assertEqual(self.url_open(f'/eva/call_trainer/{training.id}/image/nope').status_code, 404)
+        # Only the players of the training can see them.
+        self.authenticate('eva_ct_other', 'eva_ct_other')
+        self.assertEqual(self.url_open(urls[0]).status_code, 404)
+
 
 @tagged('post_install', '-at_install')
 class TestCallTrainerBus(WebsocketCase):

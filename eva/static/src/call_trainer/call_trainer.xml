@@ -226,7 +226,11 @@
 
                 <div class="o_eva_call_trainer_stage position-relative rounded overflow-hidden bg-black d-flex align-items-center justify-content-center">
                     <t t-if="this.state.screen === 'countdown'">
-                        <div class="text-center text-white">
+                        <div t-if="this.isPreloading" class="o_eva_call_trainer_preloading text-center text-white">
+                            <div class="text-uppercase opacity-75">Loading images</div>
+                            <div class="fs-1 fw-bold"><t t-out="this.state.preload.loaded"/> / <t t-out="this.state.preload.total"/></div>
+                        </div>
+                        <div t-else="" class="text-center text-white">
                             <div class="text-uppercase opacity-75">Get ready</div>
                             <div class="o_eva_call_trainer_countdown fw-bold" t-out="this.state.countdown"/>
                         </div>

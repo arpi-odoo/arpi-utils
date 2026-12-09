@@ -55,6 +55,10 @@ export class CallTrainer extends Component {
         this.livePollTimer = null;
         this.livePolling = false;
         this.focusAnswer = false;
+        // Preloaded round images by URL, kept referenced so that the browser
+        // keeps them decoded in memory and every round shows instantly. The
+        // values are promises settled once the image is loaded (or failed).
+        this.preloadedImages = new Map();
 
         this.state = proxy({
             screen: "loading",
@@ -67,6 +71,7 @@ export class CallTrainer extends Component {
             feedback: null,
             timeLeft: 0,
             countdown: 0,
+            preload: { loaded: 0, total: 0 },
             busy: false,
         });
 
@@ -255,6 +260,8 @@ export class CallTrainer extends Component {
     async openTraining(trainingId, { initial = false } = {}) {
         this.stopTimers();
         this.leaveChannel();
+        this.preloadedImages.clear();
+        this.state.preload = { loaded: 0, total: 0 };
         this.trainingId = trainingId;
         this.props.updateActionState?.({ resId: trainingId });
         try {
@@ -338,7 +345,36 @@ export class CallTrainer extends Component {
             return; // Navigated away meanwhile.
         }
         this.state.training = training;
+        this.preloadImages(training.image_urls);
         this.syncScreen(previousState);
+    }
+
+    /**
+     * Load all the images of the map (the server gives them all, not only the
+     * drawn ones, so that nothing is revealed) before the rounds need them,
+     * so that the timer never runs while an image is still loading.
+     */
+    preloadImages(urls = []) {
+        for (const url of urls) {
+            if (!this.preloadedImages.has(url)) {
+                const image = new Image();
+                image.src = url;
+                // A broken image must not block the training: it just won't
+                // be instant.
+                const loaded = image.decode().catch(() => {}).then(() => {
+                    if (this.preloadedImages.get(url) === loaded) {
+                        this.state.preload.loaded++; // Not from a previous training.
+                    }
+                    return image;
+                });
+                this.preloadedImages.set(url, loaded);
+                this.state.preload.total++;
+            }
+        }
+    }
+
+    get isPreloading() {
+        return this.state.preload.loaded < this.state.preload.total;
     }
 
     syncScreen(previousState) {
@@ -428,10 +464,17 @@ export class CallTrainer extends Component {
     // Playing
     // ------------------------------------------------------------------
 
-    startCountdown() {
+    async startCountdown() {
         this.stopTimers();
         this.state.screen = "countdown";
         this.state.countdown = COUNTDOWN_SECONDS;
+        // The countdown only starts once every image is loaded, so that no
+        // round's timer runs while its image is still loading.
+        const trainingId = this.trainingId;
+        await Promise.all(this.preloadedImages.values());
+        if (this.state.screen !== "countdown" || this.trainingId !== trainingId || this.countdownTimer) {
+            return; // Left (or restarted) meanwhile.
+        }
         this.countdownTimer = browser.setInterval(() => {
             this.state.countdown--;
             if (this.state.countdown <= 0) {

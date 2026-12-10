@@ -127,6 +127,39 @@ async function rest(token, apiPath, { raw = false } = {}) {
     return raw ? response.text() : response.json();
 }
 
+/**
+ * The open PR of `head` ("owner:branch") on `baseRepo` ("owner/name"), else a new one against `base`.
+ * Resolves with { url, number, created }.
+ */
+async function ensurePullRequest(token, { baseRepo, base, head, title, body }) {
+    const [existing] = await rest(token, `/repos/${baseRepo}/pulls?state=open&head=${encodeURIComponent(head)}`) || [];
+    if (existing) {
+        return { url: existing.html_url, number: existing.number, created: false };
+    }
+    let response;
+    try {
+        response = await fetch(`${API}/repos/${baseRepo}/pulls`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Accept': 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+                'X-GitHub-Api-Version': '2022-11-28',
+            },
+            body: JSON.stringify({ title, body, head, base }),
+            signal: AbortSignal.timeout(30000),
+        });
+    } catch (e) {
+        throw new Error(`Cannot reach GitHub: ${e.cause?.message || e.message}`);
+    }
+    const created = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        const detail = created.errors?.map((e) => e.message || e.code).filter(Boolean).join('; ');
+        throw new Error(`GitHub: ${created.message || `HTTP ${response.status}`}${detail ? ` (${detail})` : ''}`);
+    }
+    return { url: created.html_url, number: created.number, created: true };
+}
+
 const MY_PRS_QUERY = `
 query($q: String!) {
   search(query: $q, type: ISSUE, first: 100) {
@@ -358,5 +391,5 @@ function commentsPrompt({ cwd, branch, localSha, pr, threads }) {
 }
 
 module.exports = {
-    fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, getSession, graphql, rest,
+    fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, getSession, graphql, rest, ensurePullRequest,
 };

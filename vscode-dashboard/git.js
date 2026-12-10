@@ -26,9 +26,10 @@ function rootOf(config) {
     return expandHome(config.get('git.root') || '~');
 }
 
-function git(cwd, args) {
+function git(cwd, args, env = null) {
     return new Promise((resolve, reject) => {
-        execFile('git', args, { cwd, maxBuffer: 20 * 1024 * 1024, timeout: 120000 }, (error, stdout, stderr) => {
+        const options = { cwd, maxBuffer: 20 * 1024 * 1024, timeout: 120000, ...(env ? { env: { ...process.env, ...env } } : {}) };
+        execFile('git', args, options, (error, stdout, stderr) => {
             if (error) {
                 error.stdout = stdout;
                 error.message = (stderr || error.message).trim();
@@ -322,6 +323,140 @@ async function trigram(config) {
  * New task branch `branch` in `repo`, from an up-to-date origin/<version>, then checked out
  * everywhere like switchBranch (the other repos go on their version branch).
  */
+// A reference line closing a commit message: "Task: 123", "task-123", "runbot-123", "Part-of: ...".
+const REF_LINE_RE = /^(?:(?:task|opw|runbot)[\w.~-]*[-:#~ ]*\d{4,}|[A-Z][\w-]*: \S.*)$/i;
+
+/** The message with a "Task: <id>" line, in its closing block of reference lines if it has one. */
+function withTaskLine(message, taskId) {
+    const text = message.trimEnd();
+    const lastParagraph = text.split(/\n\s*\n/).pop().split('\n');
+    const joined = lastParagraph.every((line) => REF_LINE_RE.test(line.trim())) && text.includes('\n');
+    return `${text}${joined ? '\n' : '\n\n'}Task: ${taskId}\n`;
+}
+
+/**
+ * Add "Task: <id>" to the message of the last commit of `branch`, in each repo where the branch
+ * has commits of its own. Only the message changes (same tree, parents and author, like
+ * `commit --amend --only`), through commit-tree + update-ref: neither the index nor the working
+ * tree is touched, and the branch need not be checked out. Then pushed to the dev remote, with a
+ * lease on the commit before the amend: only when the dev branch held exactly it, so the push
+ * publishes the message and nothing else (no unpushed commit), or when the branch was never pushed
+ * (published whole, leased on its absence).
+ * Resolves with [{ repo, result: 'amended' | 'already' | reason, pushed, pushError }].
+ */
+/** Push the amended commit if the dev branch was at the commit before the amend, or does not exist. */
+async function pushAmend(cwd, repo, branch, before, amended, log) {
+    const remote = devRemote(repo);
+    let remoteSha;
+    try {
+        remoteSha = (await git(cwd, ['ls-remote', remote, `refs/heads/${branch}`])).split(/\s/)[0] || null;
+    } catch (e) {
+        return { pushed: false, pushError: `cannot reach ${remote}: ${e.message}` };
+    }
+    if (remoteSha === amended) {
+        return { pushed: false, pushError: null, upToDate: true };
+    }
+    if (remoteSha && remoteSha !== before) {
+        return { pushed: false, pushError: `${remote}/${branch} holds other commits` };
+    }
+    try {
+        log(`[${repo}] git push --force-with-lease ${remote} ${branch}`);
+        // An empty lease value means "only if the remote branch does not exist".
+        await git(cwd, ['push', '-q', `--force-with-lease=refs/heads/${branch}:${remoteSha || ''}`, remote, `${amended}:refs/heads/${branch}`]);
+        // Keep the remote-tracking ref in step, as a push from the branch would.
+        await git(cwd, ['update-ref', `refs/remotes/${remote}/${branch}`, amended]);
+        return { pushed: true, pushError: null };
+    } catch (e) {
+        return { pushed: false, pushError: e.message.split('\n').pop() };
+    }
+}
+
+async function addTaskToBranch(config, branch, taskId, log) {
+    const root = rootOf(config);
+    const results = [];
+    for (const repo of REPOS) {
+        const cwd = path.join(root, repo);
+        if (!fs.existsSync(path.join(cwd, '.git'))) continue;
+        const sha = await tryGit(cwd, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`]);
+        if (!sha) continue;
+        const base = await baseOf(cwd, branch);
+        const ahead = Number(await tryGit(cwd, ['rev-list', '--count', `origin/${base}..${sha}`]) || 0);
+        if (!ahead) continue;
+        const gitDir = await git(cwd, ['rev-parse', '--absolute-git-dir']);
+        const current = await tryGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']);
+        if (current === branch && ['rebase-merge', 'rebase-apply'].some((d) => fs.existsSync(path.join(gitDir, d)))) {
+            results.push({ repo, result: 'rebase in progress, not amended' });
+            continue;
+        }
+        const message = await git(cwd, ['log', '-1', '--format=%B', sha]);
+        if (taskIdsIn(message).includes(taskId)) {
+            // Nothing to amend, but a branch never pushed still gets published (no-op when it already is).
+            results.push({ repo, result: 'already', ...await pushAmend(cwd, repo, branch, sha, sha, log) });
+            continue;
+        }
+        const [name, email, date] = (await git(cwd, ['log', '-1', '--format=%an%x00%ae%x00%ad', '--date=raw', sha])).split('\0');
+        const parents = (await git(cwd, ['log', '-1', '--format=%P', sha])).split(' ').filter(Boolean);
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'work-dashboard-'));
+        const file = path.join(tmp, 'message');
+        try {
+            fs.writeFileSync(file, withTaskLine(message, taskId));
+            const amended = await git(cwd, ['commit-tree', `${sha}^{tree}`, ...parents.flatMap((p) => ['-p', p]), '-F', file],
+                { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date });
+            // With the old value: refused if the branch moved meanwhile.
+            await git(cwd, ['update-ref', '-m', `work-dashboard: add Task: ${taskId}`, `refs/heads/${branch}`, amended, sha]);
+            log(`[${repo}] ${branch}: added "Task: ${taskId}" to ${sha.slice(0, 10)} -> ${amended.slice(0, 10)}`);
+            results.push({ repo, result: 'amended', ...await pushAmend(cwd, repo, branch, sha, amended, log) });
+        } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    }
+    return results;
+}
+
+/** "owner/name" of a GitHub remote, from its URL (SSH or HTTPS). */
+async function remoteRepo(cwd, remote) {
+    const url = await git(cwd, ['config', '--get', `remote.${remote}.url`]);
+    const match = url.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/);
+    if (!match) {
+        throw new Error(`${remote} is not a GitHub remote: ${url}`);
+    }
+    return `${match[1]}/${match[2]}`;
+}
+
+/**
+ * What a PR of `branch` needs, in each repo where the branch has commits of its own and the dev
+ * remote holds exactly the local branch: the repo to open it on (origin), its base version, the
+ * head ("owner:branch") and the title and body from the last commit's message.
+ * Repos where the push is missing or behind are left out: a PR would not show the local commits.
+ */
+async function pullRequestDrafts(config, branch) {
+    const root = rootOf(config);
+    const drafts = [];
+    for (const repo of REPOS) {
+        const cwd = path.join(root, repo);
+        if (!fs.existsSync(path.join(cwd, '.git'))) continue;
+        const sha = await tryGit(cwd, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`]);
+        if (!sha) continue;
+        const base = await baseOf(cwd, branch);
+        const ahead = Number(await tryGit(cwd, ['rev-list', '--count', `origin/${base}..${sha}`]) || 0);
+        if (!ahead) continue;
+        const remote = devRemote(repo);
+        const remoteSha = (await tryGit(cwd, ['ls-remote', remote, `refs/heads/${branch}`]) || '').split(/\s/)[0];
+        if (remoteSha !== sha) continue;
+        const [baseRepo, headRepo] = await Promise.all([remoteRepo(cwd, 'origin'), remoteRepo(cwd, remote)]);
+        const [subject, ...rest] = (await git(cwd, ['log', '-1', '--format=%B', sha])).trim().split('\n');
+        drafts.push({
+            repo,
+            baseRepo,
+            base,
+            head: `${headRepo.split('/')[0]}:${branch}`,
+            title: subject,
+            body: rest.join('\n').trim(),
+        });
+    }
+    return drafts;
+}
+
 async function createBranch(config, repo, branch, log) {
     const root = rootOf(config);
     const cwd = path.join(root, repo);
@@ -420,5 +555,5 @@ function rebasePrompt(status) {
 }
 
 module.exports = {
-    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, createBranch, repoOfModule, trigram, runArp, rebasePrompt, expandHome, taskIdsIn,
+    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, createBranch, addTaskToBranch, pullRequestDrafts, withTaskLine, repoOfModule, trigram, runArp, rebasePrompt, expandHome, taskIdsIn,
 };

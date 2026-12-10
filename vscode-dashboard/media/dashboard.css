@@ -172,6 +172,9 @@ button.link-button:hover { text-decoration: underline; }
 .link-tag { font-size: 0.8em; color: var(--vscode-textLink-foreground); text-decoration: none; }
 .link-tag:hover { text-decoration: underline; }
 .small { font-size: 0.8em; }
+.easiest-toolbar { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
+.easiest-picks { border-left: 2px solid var(--vscode-charts-green, #388a34); margin: 0 12px 6px; }
+.easiest-reason { margin-top: 3px; font-size: 0.9em; }
 
 .row-main { min-width: 0; }
 

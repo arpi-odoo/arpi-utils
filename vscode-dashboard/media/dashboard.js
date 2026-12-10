@@ -147,7 +147,25 @@
 
     // ------------------------------------------------------------ runbot errors
 
-    function runbotErrorRow(error, card) {
+    /**
+     * Tasks of an error: those linking it in their description, and those its branches' commits mention.
+     * Null when unknown (no Odoo API key).
+     */
+    function errorTasks(error, branches) {
+        const known = state.runbotErrors.data?.errorTasks;
+        if (!known) return null;
+        const tasks = [...(known[error.id] || [])];
+        const odooUrl = state.git?.data?.odooUrl;
+        for (const id of new Set(branches.flatMap((b) => b.taskIds))) {
+            if (tasks.some((t) => t.id === id)) continue;
+            const task = (state.tasks.data || []).find((t) => t.id === id);
+            tasks.push(task ? { id, name: task.name, url: task.url } : { id, name: `Task #${id}`, url: `${odooUrl}/odoo/project.task/${id}` });
+        }
+        return tasks;
+    }
+
+    /** An error of the card; only mine get the Create Task (no task yet) and Fix (no branch yet) buttons. */
+    function runbotErrorRow(error, mine) {
         const row = el('div', 'row runbot-error');
         const main = el('div', 'row-main');
         const name = link(error.name, error.url, 'row-title');
@@ -174,21 +192,34 @@
         }
 
         const branches = linkedBranches('runbotIds', error.id);
+        const tasks = errorTasks(error, branches);
+        if (tasks?.length) {
+            const chips = el('div', 'tags');
+            for (const t of tasks) {
+                const chip = link(`☑ ${t.name}`, t.url, 'link-tag');
+                chip.title = `Open task #${t.id} on Odoo`;
+                chips.append(chip);
+            }
+            main.append(chips);
+        }
         if (branches.length) {
             main.append(branchChips(branches));
         }
         const side = el('div', 'runbot-error-side');
-        const seen = el('span', 'updated', ago(Date.parse(error.lastSeen)));
-        seen.title = `Last seen ${new Date(error.lastSeen).toLocaleString()}, in ${error.buildCount} builds since ${new Date(error.firstSeen).toLocaleDateString()}`;
+        const seen = el('span', 'updated', error.lastSeen ? ago(Date.parse(error.lastSeen)) : '');
+        seen.title = `${error.lastSeen ? `Last seen ${new Date(error.lastSeen).toLocaleString()}, i` : 'I'}n ${error.buildCount} builds`
+            + (error.firstSeen ? ` since ${new Date(error.firstSeen).toLocaleDateString()}` : '');
         side.append(seen);
-        if (card.unassigned) {
-            const assigning = card.assigning === error.id;
-            const assign = el('button', 'secondary review-button', assigning ? 'Assigning…' : 'Assign myself');
-            assign.title = 'Make me the fixer of this error on runbot';
-            assign.disabled = Boolean(card.assigning);
-            assign.addEventListener('click', () => vscode.postMessage({ type: 'assignRunbotError', errorId: error.id }));
-            side.append(assign);
-        } else if (!branches.length) {
+        if (mine && tasks && !tasks.length) {
+            const creating = state.runbotErrors.creatingTask === error.id;
+            const create = el('button', 'secondary review-button', creating ? 'Creating…' : 'Create Task');
+            create.title = 'Create "[Runbot] <short description>" on odoo.com, assigned to me, with the PRs and runbot bundle of the'
+                + ' error\'s branch (if any) and the error link as purpose';
+            create.disabled = Boolean(state.runbotErrors.creatingTask);
+            create.addEventListener('click', () => vscode.postMessage({ type: 'createRunbotTask', errorId: error.id }));
+            side.append(create);
+        }
+        if (mine && !branches.length) {
             const fix = el('button', 'secondary review-button', 'Fix');
             fix.title = `Create a branch from ${error.version} in the repo of ${error.module || 'the failing code'} (the other repos go on ${error.version}),`
                 + ' then open a Claude Code tab to draft the fix';
@@ -200,7 +231,7 @@
         return row;
     }
 
-    function runbotErrorGroup(key, title, errors, empty, card) {
+    function runbotErrorGroup(key, title, errors, empty, mine) {
         const details = el('details', 'group');
         details.open = !ui.collapsed[key];
         details.addEventListener('toggle', () => {
@@ -209,15 +240,60 @@
         });
         const summary = el('summary');
         summary.append(el('span', '', title), el('span', 'group-count', String(errors.length)));
-        details.append(summary, ...(errors.length ? errors.map((e) => runbotErrorRow(e, card)) : [el('p', 'empty', empty)]));
+        details.append(summary, ...(errors.length ? errors.map((e) => runbotErrorRow(e, mine)) : [el('p', 'empty', empty)]));
         return details;
     }
 
+    /** Find-the-easiest button, and Claude's picks shown as rows of the card with why they look easy. */
+    function easiestBox(data, card) {
+        const box = el('div', 'easiest');
+        const toolbar = el('div', 'easiest-toolbar');
+        const easiest = card.easiest;
+        const find = el('button', 'secondary', easiest?.loading ? 'Looking…' : 'Find the easiest');
+        find.title = 'Ask Claude which of these errors (the unassigned ones without a branch) look the easiest to fix';
+        find.disabled = Boolean(easiest?.loading) || !data.unassigned.length;
+        find.addEventListener('click', () => vscode.postMessage({ type: 'findEasiestRunbotError' }));
+        toolbar.append(find);
+        if (easiest && !easiest.loading) {
+            const close = el('button', 'link-button', 'Clear');
+            close.addEventListener('click', () => vscode.postMessage({ type: 'closeEasiestRunbotError' }));
+            toolbar.append(close);
+        }
+        box.append(toolbar);
+        if (!easiest || easiest.loading) {
+            return box;
+        }
+        if (easiest.error) {
+            const error = el('div', 'error');
+            error.append(el('p', '', `Search failed: ${easiest.error}`));
+            box.append(error);
+            return box;
+        }
+        const picks = el('div', 'group easiest-picks');
+        for (const pick of easiest.picks) {
+            const error = data.unassigned.find((e) => e.id === pick.id);
+            // Assigned to someone, or fixed, since.
+            if (!error) continue;
+            const row = runbotErrorRow(error, false);
+            const main = row.querySelector('.row-main');
+            if (pick.reason) main.append(el('div', 'easiest-reason', pick.reason));
+            if (pick.fix) main.append(el('div', 'muted small', `Likely fix: ${pick.fix}`));
+            picks.append(row);
+        }
+        if (picks.children.length) box.append(picks);
+        if (easiest.note) box.append(el('p', 'hint muted', `${easiest.note} · ${ago(easiest.at)}`));
+        return box;
+    }
+
     function renderRunbotErrors(body, data, card) {
-        body.append(runbotErrorGroup('runbot-mine', 'Assigned to me', data.mine, `No open runbot error assigned to ${data.login}.`, card));
+        body.append(easiestBox(data, card));
+        if (data.errorTasksError) {
+            body.append(el('p', 'hint muted', data.errorTasksError));
+        }
+        body.append(runbotErrorGroup('runbot-mine', 'Assigned to me', data.mine, `No open runbot error assigned to ${data.login}.`, true));
         if (data.team) {
             body.append(runbotErrorGroup('runbot-team', `Unassigned in ${data.team}`, data.unassigned,
-                'Every open error of the team has someone on it.', { ...card, unassigned: true }));
+                'Every open error of the team has someone on it.', false));
         }
     }
 
@@ -1408,6 +1484,8 @@
     };
     // Cards showing my branches (switch chips): redrawn when the branches or a running git action change.
     const GIT_DEPENDENT = ['tasks', 'runbotErrors'];
+    // The task names of the runbot error rows come from the tasks card.
+    const TASKS_DEPENDENT = ['runbotErrors'];
 
     function renderMeta(section, card) {
         const meta = section.querySelector('.meta');
@@ -1473,7 +1551,8 @@
         for (const name of Object.keys(CARDS)) {
             if (!state[name]) continue;
             const json = JSON.stringify(GIT_DEPENDENT.includes(name)
-                ? [state[name], state.git?.data?.branches, state.git?.data?.branch, state.git?.running]
+                ? [state[name], state.git?.data?.branches, state.git?.data?.branch, state.git?.running,
+                    TASKS_DEPENDENT.includes(name) ? state.tasks?.data : null]
                 : state[name]);
             if (rendered[name] === json) continue;
             rendered[name] = json;

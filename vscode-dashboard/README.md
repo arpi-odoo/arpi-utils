@@ -41,15 +41,34 @@ A VS Code panel summarizing work items:
 - **Runbot Errors** (under My Tasks): the open [runbot errors](https://runbot.odoo.com/runbot/api)
   assigned to my GitHub login, then in a second group the unassigned ones of my team
   (`workDashboard.runbot.team`; runbot only lists errors seen in more than one build), most recently
-  seen first. **Assign myself** on an unassigned one makes me its fixer on runbot, through its JSON-2
-  API (`runbot.build.error/write`) with a runbot API key: asked the first time, kept in VS Code's secret
-  storage (*Set Runbot API Key…* / *Forget Runbot API Key*). Click an error to open it on runbot; hover the age for the build count. Like a task row,
+  seen first. Click an error to open it on runbot (to assign it, among others); hover the age for the
+  build count. Like a task row,
   each shows my local branches linked to it, by name or commit message (`runbot-<id>`,
   `runbot-error-<id>`, `fix_runbot_<id>`, the error link), to switch to. Without a branch, my errors have **Fix**, which
   creates `<version>-<module>-fix_runbot_<id>-<me>` from `origin/<version>` (the lowest version
   it shows in) in the repo of the failing code, puts the other repos on that version branch (refused with
   uncommitted changes), then opens a Claude Code tab to reproduce the error with its canonical tag and
-  draft the fix, uncommitted, ending with a commit message carrying `runbot-<id>`.
+  fix it, then commit the fix on that branch (not pushed) with a message carrying `runbot-<id>`. When the error
+  turns out to be fixed upstream already, Claude deletes that branch instead (back on the version
+  branch) and ends with the fixing PR, as `odoo/<repo>#<number>`.
+  Each error also shows its odoo.com tasks: those of the pipe whose description links the error, and
+  those its branches' commits mention. Without any, my errors have **Create Task**, which creates `[Runbot] <short description>`
+  (the description by `claude -p`, falling back to the test name) in the first project of
+  `workDashboard.tasks.projectIds`, assigned to me, in the stage `workDashboard.runbot.taskStage` (RD Dev), its description listing the PRs (`PR Com` / `PR Ent` /
+  `PR Upg`) and the runbot bundle of the error's branch when there is one, then a `Purpose` heading 2 and the error link. It then adds `Task: <id>` to the message of the
+  last commit of that branch in each repo (only the message: index, working tree and checkout untouched),
+  so the branch shows under the task too, and pushes it to the dev remote, with a lease on the commit before
+  the amend: only where the dev branch held exactly that commit or does not exist yet (else **Push** is left to me);
+  a branch whose commit already carries the `Task:` line is pushed the same way when it never was.
+  Where the branch is then pushed without an open PR, it opens one on `odoo/<repo>` against its version, titled and
+  described from the commit message, and rewrites the task description with all the PRs; the runbot bundle line is
+  added as soon as runbot knows the branch (checked right away, then every 30 s for 5 minutes).
+  **Find the easiest** asks `claude -p` (no tools, `workDashboard.summary.model`) which errors look the
+  easiest to fix, among my errors without a branch yet and the unassigned ones of the team (none with a
+  fixing PR): the 30 best by a rough score (not random, one test with a test tag, a plain assertion, no
+  tour/browser/timeout) go to Claude with their tracebacks, and its 3 picks show at the top of the card
+  with why they look easy and the likely fix (and *Fix* on mine). When Claude
+  fails, the rough score alone ranks them.
 - **Task Review** (above Review Requests): one odoo.com task under review. Load it by id or
   link, from the *Review* button of a review request, or with the
   *Review a Task…* command; the last few stay as chips. It shows the task (description folded),
@@ -127,6 +146,7 @@ A VS Code panel summarizing work items:
 | `workDashboard.summary.claudePath` | `claude` | CLI used for the Current Dev summary |
 | `workDashboard.summary.model` | `haiku` | model of that summary, empty = CLI default |
 | `workDashboard.runbot.team` | `rd-vidange-hr` | its unassigned runbot errors are listed too, empty = mine only |
+| `workDashboard.runbot.taskStage` | `RD Dev` | stage of the tasks made by Create Task, empty = first stage |
 | `workDashboard.refreshMinutes` | `10` | 0 = no auto refresh |
 
 ## How it works

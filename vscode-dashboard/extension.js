@@ -6,22 +6,23 @@ const { OdooClient, OdooError } = require('./odoo');
 const { CardError } = require('./errors');
 const { fetchTasks, countTasks } = require('./tasks');
 const {
-    fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, getSession,
+    fetchReviewRequests, fetchMyPullRequests, fetchReviewThreads, resolveReviewThread, commentsPrompt, getSession, ensurePullRequest,
 } = require('./github');
 const {
-    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, createBranch, repoOfModule, trigram, runArp, rebasePrompt, expandHome,
+    fetchGitStatus, commitChanges, uncommittedChanges, switchBranch, createBranch, addTaskToBranch, pullRequestDrafts, repoOfModule, trigram, runArp, rebasePrompt, expandHome,
 } = require('./git');
 const { summarizeBranch, cachedSummary } = require('./summary');
 const { searchTaskForPrs } = require('./tasksearch');
-const { fetchRunbotStatus, runbotPrompt, RUNBOT } = require('./runbot');
-const { fetchMyRunbotErrors, errorBranchName, runbotErrorPrompt } = require('./runboterrors');
+const { fetchRunbotStatus, runbotPrompt } = require('./runbot');
+const {
+    fetchMyRunbotErrors, errorBranchName, runbotErrorPrompt, findEasiestErrors, fetchErrorTasks, shortErrorDescription, errorTaskDescription,
+} = require('./runboterrors');
 const {
     parseReviewKey, isPrKey, readTask, readPrTask, findTaskPrs, findPrKeyPrs, mainBranch, myOpenThreads, findingsPath, readFindings, addFindingExcerpts, createDraftReview, reviewTaskPrompt,
     applyPendingActions, findDraft, askCommentPrompt,
 } = require('./taskreview');
 
 const SECRET_API_KEY = 'workDashboard.odooApiKey';
-const SECRET_RUNBOT_KEY = 'workDashboard.runbotApiKey';
 
 let context = null;
 
@@ -449,7 +450,23 @@ async function fetchRunbotErrorsCard(cfg) {
         throw new CardError('Not signed in to GitHub (runbot assigns errors by GitHub login).', 'githubSignIn', 'Sign in to GitHub');
     }
     const team = cfg.get('runbot.team') || null;
-    return { login: session.account.label, team, ...await fetchMyRunbotErrors(session.account.label, team) };
+    const [errors, tasks] = await Promise.all([
+        fetchMyRunbotErrors(session.account.label, team),
+        fetchErrorTasksOrNote(cfg),
+    ]);
+    return { login: session.account.label, team, ...errors, ...tasks };
+}
+
+/** The pipe's tasks linking an error, or why they are unknown (the errors still show without them). */
+async function fetchErrorTasksOrNote(cfg) {
+    if (!(await getApiKey())) {
+        return { errorTasks: null, errorTasksError: 'No Odoo API key set: tasks of the errors unknown.' };
+    }
+    try {
+        return { errorTasks: await fetchErrorTasks(await odooClient(cfg), cfg.get('tasks.projectIds') || []), errorTasksError: null };
+    } catch (e) {
+        return { errorTasks: null, errorTasksError: `Tasks of the errors: ${e.message}` };
+    }
 }
 
 const CARDS = {
@@ -612,7 +629,7 @@ async function setApiKey() {
     });
     if (key) {
         await context.secrets.store(SECRET_API_KEY, key.trim());
-        await Promise.all([refreshCard('tasks'), refreshCard('taskReview')]);
+        await Promise.all([refreshCard('tasks'), refreshCard('taskReview'), refreshCard('runbotErrors')]);
     }
 }
 
@@ -801,57 +818,201 @@ async function fixRunbotError(errorId) {
     }));
 }
 
-async function setRunbotApiKey() {
-    const key = await vscode.window.showInputBox({
-        title: 'Runbot API key',
-        prompt: `Generate one in ${RUNBOT}: My Preferences → Account Security → New API Key. Stored in VS Code's secret storage.`,
-        password: true,
-        ignoreFocusOut: true,
-        validateInput: (value) => (value.trim() ? null : 'The key cannot be empty'),
-    });
-    if (!key) {
-        return null;
+/**
+ * Task on odoo.com for a runbot error, assigned to me in the first project of the pipe:
+ * "[Runbot] <short description>", with the PRs and runbot bundle of its branch and the error link.
+ */
+async function createRunbotTask(errorId) {
+    const data = state.runbotErrors.data;
+    const error = data && [...data.mine, ...data.unassigned].find((e) => e.id === errorId);
+    if (!error || state.runbotErrors.creatingTask) {
+        return;
     }
-    await context.secrets.store(SECRET_RUNBOT_KEY, key.trim());
-    return key.trim();
+    const cfg = config();
+    const projectId = (cfg.get('tasks.projectIds') || [])[0];
+    if (!projectId) {
+        vscode.window.showErrorMessage('Work Dashboard: set workDashboard.tasks.projectIds: the task goes in its first project.');
+        return;
+    }
+    setCardState('runbotErrors', { creatingTask: errorId });
+    try {
+        const client = await odooClient(cfg);
+        // The branch of the error, the current one first: its PRs and its runbot bundle.
+        const git = state.git.data;
+        const branch = (git?.branches || []).filter((b) => (b.runbotIds || []).includes(errorId))
+            .sort((a, b) => (b.name === git.branch) - (a.name === git.branch) || b.date - a.date)[0]?.name;
+        const prs = branch ? (git.prs || []).filter((p) => p.branch === branch && p.state !== 'closed') : [];
+        const order = ['odoo', 'enterprise', 'upgrade'];
+        prs.sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo));
+        let bundle = null;
+        if (branch) {
+            try {
+                bundle = (await fetchRunbotStatus(branch, {}))?.bundle || null;
+            } catch {
+                // No runbot line then.
+            }
+        }
+        const stageName = cfg.get('runbot.taskStage') || '';
+        const [uid, title, stages] = await Promise.all([
+            client.uid(),
+            shortErrorDescription(error, { claudePath: expandHome(cfg.get('summary.claudePath') || 'claude'), model: cfg.get('summary.model') }),
+            stageName
+                ? client.call('project.task.type', 'search_read', {
+                    domain: [['name', '=', stageName], ['project_ids', 'in', [projectId]]], fields: ['id'], limit: 1,
+                })
+                : [],
+        ]);
+        const [taskId] = await client.call('project.task', 'create', {
+            vals_list: [{
+                name: `[Runbot] ${title}`,
+                project_id: projectId,
+                user_ids: [uid],
+                description: errorTaskDescription({ error, prs, bundle }),
+                ...(stages.length ? { stage_id: stages[0].id } : {}),
+            }],
+        });
+        const stageNote = stageName && !stages.length ? ` Stage "${stageName}" not found in project ${projectId}: left in its first stage.` : '';
+        const url = `${client.url}/odoo/${projectId}/tasks/${taskId}`;
+        // Show it on the row now; the refresh reads it back.
+        const current = state.runbotErrors.data;
+        setCardState('runbotErrors', {
+            data: { ...current, errorTasks: { ...current.errorTasks, [errorId]: [{ id: taskId, name: `[Runbot] ${title}`, url }] } },
+        });
+        refreshCard('tasks');
+        // Link the branch to the task as for any task branch: "Task: <id>" in its commit message.
+        let amendNote = stageNote;
+        if (branch) {
+            try {
+                const results = await addTaskToBranch(cfg, branch, taskId, (line) => gitOutput.appendLine(line));
+                const amended = results.filter((r) => r.result === 'amended');
+                const pushed = amended.filter((r) => r.pushed).map((r) => r.repo);
+                const unpushed = amended.filter((r) => !r.pushed).map((r) => `${r.repo} (${r.pushError})`);
+                const published = results.filter((r) => r.result === 'already' && r.pushed).map((r) => r.repo);
+                const skipped = results.filter((r) => !['amended', 'already'].includes(r.result)).map((r) => `${r.repo}: ${r.result}`);
+                if (published.length) {
+                    amendNote += ` Branch pushed in ${published.join(', ')}.`;
+                }
+                if (pushed.length) {
+                    amendNote += ` Commit message amended with "Task: ${taskId}" and pushed in ${pushed.join(', ')}.`;
+                }
+                if (unpushed.length) {
+                    amendNote += ` Amended but not pushed in ${unpushed.join(', ')}: push from the dashboard.`;
+                }
+                if (skipped.length) {
+                    amendNote += ` Not amended: ${skipped.join('; ')}.`;
+                }
+            } catch (e) {
+                amendNote = ` The commit message could not be amended: ${e.message}`;
+            }
+            // Open the missing PRs of the pushed branch, then list them all in the task.
+            try {
+                const opened = await openBranchPullRequests(cfg, branch, prs);
+                const created = opened.filter((p) => p.created).map((p) => p.url);
+                if (created.length) {
+                    amendNote += ` PR opened: ${created.join(', ')}.`;
+                }
+                if (opened.length) {
+                    const allPrs = [...prs.filter((p) => !opened.some((o) => o.repo === p.repo)), ...opened]
+                        .sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo));
+                    await writeErrorTaskDescription(client, taskId, { error, prs: allPrs, bundle });
+                    if (!bundle) {
+                        addBundleWhenKnown(client, taskId, { error, prs: allPrs, branch });
+                    }
+                    refreshCard('git', { fetch: true });
+                }
+            } catch (e) {
+                amendNote += ` The PRs could not be opened: ${e.message}`;
+            }
+            refreshCard('git', { fetch: false });
+        }
+        const open = 'Open task';
+        vscode.window.showInformationMessage(`Work Dashboard: task #${taskId} "[Runbot] ${title}" created.${amendNote}`, open)
+            .then((answer) => answer === open && vscode.env.openExternal(vscode.Uri.parse(url)));
+    } catch (e) {
+        vscode.window.showErrorMessage(`Work Dashboard: could not create the task of runbot error ${errorId}: ${e.message}`);
+    } finally {
+        setCardState('runbotErrors', { creatingTask: null });
+    }
 }
 
-/** Make me the fixer of an unassigned error of my team, through runbot's JSON-2 API. */
-async function assignRunbotError(errorId) {
-    const error = state.runbotErrors.data?.unassigned.find((e) => e.id === errorId);
-    if (!error || state.runbotErrors.assigning) {
+/**
+ * Open a PR, from its last commit's message, in each repo where `branch` is pushed to the dev
+ * remote and has no open PR yet among `known`. Resolves with [{ repo, url, created }] for
+ * every repo where the branch is pushed.
+ */
+async function openBranchPullRequests(cfg, branch, known) {
+    const drafts = await pullRequestDrafts(cfg, branch);
+    if (!drafts.length) {
+        return [];
+    }
+    const session = await getSession(true);
+    if (!session) {
+        throw new Error('not signed in to GitHub');
+    }
+    const opened = [];
+    for (const draft of drafts) {
+        const pr = known.find((p) => p.repo === draft.repo);
+        if (pr) {
+            opened.push({ repo: draft.repo, url: pr.url, created: false });
+            continue;
+        }
+        gitOutput.appendLine(`[${draft.repo}] open PR ${draft.head} -> ${draft.baseRepo}:${draft.base}`);
+        opened.push({ repo: draft.repo, ...await ensurePullRequest(session.accessToken, draft) });
+    }
+    return opened;
+}
+
+function writeErrorTaskDescription(client, taskId, { error, prs, bundle }) {
+    return client.call('project.task', 'write', {
+        ids: [taskId], vals: { description: errorTaskDescription({ error, prs, bundle }) },
+    });
+}
+
+/** Runbot sees a new branch within minutes: poll its bundle a while, then add it to the task. */
+async function addBundleWhenKnown(client, taskId, { error, prs, branch }) {
+    for (let attempt = 0; attempt <= 10; attempt++) {
+        if (attempt) {
+            await new Promise((resolve) => setTimeout(resolve, 30000));
+        }
+        try {
+            const bundle = (await fetchRunbotStatus(branch, {}))?.bundle;
+            if (bundle) {
+                await writeErrorTaskDescription(client, taskId, { error, prs, bundle });
+                return;
+            }
+        } catch {
+            // Try again at the next attempt.
+        }
+    }
+    gitOutput.appendLine(`Runbot has no bundle ${branch} after 5 minutes: task #${taskId} left without its runbot link.`);
+}
+
+/**
+ * The errors of the card that look the easiest to fix, by Claude: the unassigned ones of my team
+ * without a branch yet, none with a fixing PR.
+ */
+async function findEasiestRunbotError() {
+    const data = state.runbotErrors.data;
+    if (!data || state.runbotErrors.easiest?.loading) {
         return;
     }
-    const apiKey = (await context.secrets.get(SECRET_RUNBOT_KEY)) || (await setRunbotApiKey());
-    if (!apiKey) {
-        return;
-    }
-    setCardState('runbotErrors', { assigning: errorId });
+    const linked = new Set((state.git.data?.branches || []).flatMap((b) => b.runbotIds || []));
+    const errors = data.unassigned.filter((e) => !linked.has(e.id) && !e.fixingPr);
+    setCardState('runbotErrors', { easiest: { loading: true } });
+    const cfg = config();
+    let easiest;
     try {
-        const client = new OdooClient({ url: RUNBOT, apiKey });
-        await client.call('runbot.build.error', 'write', { ids: [errorId], vals: { responsible: await client.uid() } });
-        // Move it to my errors now; the next refresh reads it back from runbot.
-        const data = state.runbotErrors.data;
-        setCardState('runbotErrors', {
-            data: {
-                ...data,
-                mine: [...data.mine, error].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen)),
-                unassigned: data.unassigned.filter((e) => e.id !== errorId),
-            },
+        easiest = await findEasiestErrors({
+            errors,
+            claudePath: expandHome(cfg.get('summary.claudePath') || 'claude'),
+            model: cfg.get('summary.model'),
         });
     } catch (e) {
-        if (e instanceof OdooError && e.status === 401) {
-            const again = 'Set Runbot API key…';
-            if (await vscode.window.showErrorMessage(`Work Dashboard: runbot rejected the API key (${e.message}).`, again) === again) {
-                await setRunbotApiKey();
-            }
-        } else {
-            vscode.window.showErrorMessage(`Work Dashboard: could not assign runbot error ${errorId}: ${e.message}`);
-        }
-    } finally {
-        setCardState('runbotErrors', { assigning: null });
+        easiest = { error: e.message };
     }
+    setCardState('runbotErrors', { easiest: { loading: false, at: Date.now(), ...easiest } });
 }
+
 
 async function resolveThread(threadId) {
     try {
@@ -989,8 +1150,14 @@ function setupPanel(newPanel) {
             case 'openFile':
                 openRepoFile(message.repo, message.path, message.line);
                 break;
-            case 'assignRunbotError':
-                assignRunbotError(Number(message.errorId));
+            case 'createRunbotTask':
+                createRunbotTask(Number(message.errorId));
+                break;
+            case 'findEasiestRunbotError':
+                findEasiestRunbotError();
+                break;
+            case 'closeEasiestRunbotError':
+                setCardState('runbotErrors', { easiest: null });
                 break;
             case 'fixRunbotError':
                 fixRunbotError(Number(message.errorId));
@@ -1107,11 +1274,6 @@ function activate(ctx) {
         watchFindings(),
         vscode.commands.registerCommand('workDashboard.setApiKey', setApiKey),
         vscode.commands.registerCommand('workDashboard.githubSignIn', githubSignIn),
-        vscode.commands.registerCommand('workDashboard.setRunbotApiKey', setRunbotApiKey),
-        vscode.commands.registerCommand('workDashboard.clearRunbotApiKey', async () => {
-            await ctx.secrets.delete(SECRET_RUNBOT_KEY);
-            vscode.window.showInformationMessage('Work Dashboard: runbot API key forgotten.');
-        }),
         vscode.commands.registerCommand('workDashboard.clearApiKey', async () => {
             await ctx.secrets.delete(SECRET_API_KEY);
             vscode.window.showInformationMessage('Work Dashboard: Odoo API key forgotten.');

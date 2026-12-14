@@ -75,6 +75,10 @@ registry.category("web_tour.tours").add("eva_call_trainer_menu", {
             run: "selectByLabel Menu Tour Map B",
         },
         {
+            content: "The map's banner and name follow the selection",
+            trigger: ".o_eva_call_trainer_hero h2:contains(Menu Tour Map B)",
+        },
+        {
             trigger: ".o_eva_call_trainer p:contains(1 calls, 1 images)",
         },
         {

@@ -10,7 +10,7 @@
                     <div class="oe_button_box" name="button_box">
                         <button name="action_open_answers"
                             class="oe_stat_button"
-                            icon="insights"
+                            icon="bar_chart"
                             invisible="not id"
                             type="object">
                             <div class="o_stat_info">Stats</div>

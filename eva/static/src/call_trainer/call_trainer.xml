@@ -25,18 +25,8 @@
         </t>
         <t t-else="">
             <t t-set="home" t-value="this.state.home"/>
-            <div class="d-flex flex-wrap align-items-center gap-3 mb-4">
-                <h1 class="mb-0"><i class="oi oi-fw me-2" data-icon="target"/>Call Trainer</h1>
-                <div class="d-flex align-items-center gap-1 me-auto">
-                    <select class="o_eva_call_trainer_map_select form-select form-select-lg" aria-label="Map"
-                        t-on-change="(ev) => this.onMapChange(ev)">
-                        <option t-foreach="this.mapOptions" t-as="map" t-key="map.id"
-                            t-att-value="map.id" t-att-selected="map.id === home.map.id" t-out="map.name"/>
-                    </select>
-                    <button class="btn btn-link" title="Open the map" t-on-click="() => this.openMap()">
-                        <i class="oi" data-icon="open_in_new"/>
-                    </button>
-                </div>
+            <div class="d-flex flex-wrap align-items-center gap-3 mb-3">
+                <h1 class="mb-0 me-auto"><i class="oi oi-fw me-2" data-icon="my_location"/>Call Trainer</h1>
                 <div class="o-form-buttonbox d-flex">
                     <button class="btn oe_stat_button btn-outline-secondary" t-on-click="() => this.openStatAction('eva.action_eva_call_training_participant')">
                         <i class="o_button_icon oi oi-fw" data-icon="trophy"/>
@@ -46,7 +36,7 @@
                         </div>
                     </button>
                     <button class="btn oe_stat_button btn-outline-secondary" t-on-click="() => this.openStatAction('eva.action_eva_call_training_answer')">
-                        <i class="o_button_icon oi oi-fw" data-icon="insights"/>
+                        <i class="o_button_icon oi oi-fw" data-icon="bar_chart"/>
                         <div class="o_stat_info">
                             <span class="o_stat_value" t-out="home.my_answer_count"/>
                             <span class="o_stat_text">Call Stats</span>
@@ -59,6 +49,28 @@
                             <span class="o_stat_text">Trainings</span>
                         </div>
                     </button>
+                </div>
+            </div>
+
+            <div class="o_eva_call_trainer_hero position-relative overflow-hidden rounded mb-4 bg-dark">
+                <img t-if="home.map.banner_url" t-key="home.map.id" class="position-absolute top-0 start-0 w-100 h-100 object-fit-cover"
+                    t-att-src="home.map.banner_url" alt=""/>
+                <div class="o_eva_call_trainer_hero_overlay position-absolute top-0 start-0 w-100 h-100"/>
+                <div class="position-absolute bottom-0 start-0 w-100 p-3 p-md-4 d-flex flex-wrap align-items-end gap-3">
+                    <div class="me-auto text-white">
+                        <div class="text-uppercase small opacity-75">Map</div>
+                        <h2 class="o_eva_call_trainer_hero_title mb-0 text-white text-uppercase fw-bold" t-out="home.map.name"/>
+                    </div>
+                    <div class="d-flex align-items-center gap-2">
+                        <select class="o_eva_call_trainer_map_select form-select bg-white text-dark" aria-label="Change the map"
+                            t-on-change="(ev) => this.onMapChange(ev)">
+                            <option t-foreach="this.mapOptions" t-as="map" t-key="map.id"
+                                t-att-value="map.id" t-att-selected="map.id === home.map.id" t-out="map.name"/>
+                        </select>
+                        <button class="btn btn-light" title="Open the map" t-on-click="() => this.openMap()">
+                            <i class="oi" data-icon="open_in_new"/>
+                        </button>
+                    </div>
                 </div>
             </div>
 
@@ -326,10 +338,10 @@
                 <i class="oi me-1" data-icon="groups"/>Join the rematch
             </button>
             <button t-elif="this.me" class="btn btn-primary" t-on-click="() => this.rematch()">
-                <i class="oi me-1" data-icon="replay"/>Play again
+                <i class="oi me-1" data-icon="play_arrow"/>Play again
             </button>
             <button class="btn btn-secondary" t-on-click="() => this.openStatAction('eva.action_eva_call_training_answer')">
-                <i class="oi me-1" data-icon="insights"/>My call stats
+                <i class="oi me-1" data-icon="bar_chart"/>My call stats
             </button>
             <button class="btn btn-secondary" t-on-click="() => this.loadHome()">Back</button>
         </div>

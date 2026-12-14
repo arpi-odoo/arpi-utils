@@ -338,7 +338,13 @@ class EvaCallTraining(models.Model):
         my_results = Participant.search(my_results_domain, limit=10)
         best = Participant.search(my_results_domain, order='accuracy desc, score desc', limit=1)
         return {
-            'map': {'id': game_map.id, 'name': game_map.name},
+            'map': {
+                'id': game_map.id,
+                'name': game_map.name,
+                # Some banners are huge (8K): let the server scale them down.
+                'banner_url': game_map.with_context(bin_size=True).banner and f'/web/image/eva.map/{game_map.id}/banner/1920x0'
+                    f'?unique={game_map.write_date.timestamp():.0f}',
+            },
             'channel': f'eva.call.trainer.map_{game_map.id}',
             'call_count': len(calls),
             'image_count': sum(calls.mapped('image_count')),

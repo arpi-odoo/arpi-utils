@@ -9,7 +9,7 @@
                     <div class="oe_button_box" name="button_box">
                         <button name="action_open_call_trainer"
                             class="oe_stat_button"
-                            icon="target"
+                            icon="my_location"
                             type="object"
                             invisible="not call_count">
                             <div class="o_stat_info">

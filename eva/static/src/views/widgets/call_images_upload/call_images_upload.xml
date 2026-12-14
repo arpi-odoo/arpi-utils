@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+
+    <t t-name="eva.CallImagesUpload">
+        <label t-att-for="this.inputId" class="o_eva_call_images_upload btn btn-primary mb-0"
+            t-att-class="{ 'disabled': this.state.uploading }">
+            <t t-if="this.state.uploading">
+                <i class="oi oi-spin me-1" data-icon="autorenew"/>Uploading <t t-out="this.state.uploading"/> image(s)...
+            </t>
+            <t t-else=""><i class="oi me-1" data-icon="add_photo_alternate"/>Upload Images</t>
+        </label>
+        <input t-att-id="this.inputId" type="file" class="visually-hidden" multiple="multiple" accept="image/*"
+            t-att-disabled="this.state.uploading" t-on-change="(ev) => this.onFilesSelected(ev)"/>
+    </t>
+
+</templates>

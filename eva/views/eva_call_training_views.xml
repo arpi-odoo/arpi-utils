@@ -28,8 +28,7 @@
                     <!-- Images are uploaded straight to the server, several at once: adding
                          them one by one in the form gets slower with each unsaved image. -->
                     <div class="mb-3">
-                        <widget name="attach_document" string="Upload Images" action="action_attach_images"
-                            highlight="1" options="{'accepted_file_extensions': 'image/*'}"/>
+                        <widget name="eva_call_images_upload"/>
                     </div>
                     <field name="image_ids" mode="kanban" context="{'default_call_id': id}">
                         <kanban create="0">

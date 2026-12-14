@@ -187,7 +187,7 @@
         <field name="context">{'search_default_mine': 1, 'search_default_finished': 1, 'search_default_group_by_map': 1}</field>
         <field name="help" type="html">
             <p class="o_view_nocontent_smiling_face">No Call Trainer score yet</p>
-            <p>Open a map and click "Call Trainer" to start training your calls.</p>
+            <p>Open the "Call Trainer" menu, pick a map and start training your calls.</p>
         </field>
     </record>
 
@@ -267,7 +267,27 @@
         <field name="context">{'search_default_mine': 1, 'pivot_row_groupby': ['map_id', 'call_id']}</field>
         <field name="help" type="html">
             <p class="o_view_nocontent_smiling_face">No answer yet</p>
-            <p>Open a map and click "Call Trainer" to start training your calls.</p>
+            <p>Open the "Call Trainer" menu, pick a map and start training your calls.</p>
+        </field>
+    </record>
+
+    <record id="eva_call_training_view_search" model="ir.ui.view">
+        <field name="name">eva.call.training.search</field>
+        <field name="model">eva.call.training</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="map_id"/>
+                <field name="host_id"/>
+                <filter name="lobby" string="Lobby" domain="[('state', '=', 'lobby')]"/>
+                <filter name="running" string="In Progress" domain="[('state', '=', 'running')]"/>
+                <filter name="done" string="Finished" domain="[('state', '=', 'done')]"/>
+                <separator/>
+                <filter name="start_date" string="Date" date="start_date"/>
+                <group>
+                    <filter name="group_by_map" string="Map" context="{'group_by': 'map_id'}"/>
+                    <filter name="group_by_host" string="Host" context="{'group_by': 'host_id'}"/>
+                </group>
+            </search>
         </field>
     </record>
 
@@ -275,6 +295,7 @@
         <field name="name">Call Trainings</field>
         <field name="res_model">eva.call.training</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="eva_call_training_view_search"/>
     </record>
 
     <!-- The game itself -->
@@ -284,30 +305,11 @@
         <field name="path">call-trainer</field>
     </record>
 
+    <!-- Scores, call stats and trainings are reached from the trainer's stat buttons. -->
     <menuitem
         id="menu_eva_call_trainer_menu"
         name="Call Trainer"
         parent="menu_eva_root"
+        action="action_eva_call_trainer"
         sequence="35"/>
-
-    <menuitem
-        id="menu_eva_call_trainer_scores"
-        name="Scores"
-        parent="menu_eva_call_trainer_menu"
-        action="action_eva_call_training_participant"
-        sequence="10"/>
-
-    <menuitem
-        id="menu_eva_call_trainer_stats"
-        name="Call Stats"
-        parent="menu_eva_call_trainer_menu"
-        action="action_eva_call_training_answer"
-        sequence="20"/>
-
-    <menuitem
-        id="menu_eva_call_trainer_trainings"
-        name="Trainings"
-        parent="menu_eva_call_trainer_menu"
-        action="action_eva_call_training"
-        sequence="30"/>
 </odoo>

@@ -329,14 +329,14 @@ class EvaCallTraining(models.Model):
                 ('user_id', '=', self.env.uid), ('state', '!=', 'finished'),
             ]),
         ])
-        my_results = self.env['eva.call.training.participant'].search([
+        Participant = self.env['eva.call.training.participant']
+        my_results_domain = [
             ('map_id', '=', map_id),
             ('user_id', '=', self.env.uid),
             ('state', '=', 'finished'),
-        ], limit=10)
-        best = self.env['eva.call.training.participant'].search([
-            ('map_id', '=', map_id), ('user_id', '=', self.env.uid), ('state', '=', 'finished'),
-        ], order='accuracy desc, score desc', limit=1)
+        ]
+        my_results = Participant.search(my_results_domain, limit=10)
+        best = Participant.search(my_results_domain, order='accuracy desc, score desc', limit=1)
         return {
             'map': {'id': game_map.id, 'name': game_map.name},
             'channel': f'eva.call.trainer.map_{game_map.id}',
@@ -364,6 +364,12 @@ class EvaCallTraining(models.Model):
                 'rank': result._get_ranks()[result.id] if result.training_id.participant_count > 1 else False,
             } for result in my_results],
             'best_accuracy': best.accuracy if best else False,
+            # Counters of the stat buttons, matching their actions' default filters.
+            'my_result_count': Participant.search_count(my_results_domain),
+            'my_answer_count': self.env['eva.call.training.answer'].search_count([
+                ('map_id', '=', map_id), ('user_id', '=', self.env.uid),
+            ]),
+            'training_count': self.search_count([('map_id', '=', map_id)]),
         }
 
 

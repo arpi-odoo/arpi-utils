@@ -1412,7 +1412,13 @@
         heading.append(name);
         const meta = el('div', 'tags');
         meta.append(el('span', 'muted', task.isPr ? task.id : `#${task.id}`));
-        if (task.isPr) meta.append(el('span', 'pill', 'No task'));
+        if (task.isPr && task.sentry) {
+            const sentry = link(`Sentry ${task.sentry.id}`, task.sentry.url, 'pill');
+            sentry.title = 'Open the Sentry issue named in the PR description or its commits';
+            meta.append(sentry);
+        } else if (task.isPr) {
+            meta.append(el('span', 'pill', 'No task'));
+        }
         if (task.stage) meta.append(el('span', task.cancelled ? 'pill canceled' : 'pill', task.stage));
         if (task.assignees.length) meta.append(el('span', 'author', task.assignees.join(', ')));
         heading.append(meta);

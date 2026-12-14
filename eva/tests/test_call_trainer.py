@@ -207,6 +207,16 @@ class TestCallTrainerTour(HttpCase):
         })
         self.start_tour(f'/odoo/action-eva.action_eva_map/{game_map.id}', 'eva_call_trainer_solo', login='admin')
 
+    def test_menu_tour(self):
+        map_a, map_b = self.env['eva.map'].create([{'name': 'Menu Tour Map A'}, {'name': 'Menu Tour Map B'}])
+        self.env['eva.map.call'].create([{
+            'map_id': game_map.id,
+            'name': name,
+            'image_ids': [(0, 0, {'image': _image()})],
+        } for game_map, name in [(map_a, 'Box'), (map_a, 'Top'), (map_b, 'Mid')]])
+        self.start_tour('/odoo/call-trainer', 'eva_call_trainer_menu', login='admin')
+        self.assertEqual(self.env['eva.call.training'].search([('host_id.login', '=', 'admin')]).map_id, map_b)
+
     def test_images_bundle(self):
         game_map = self.env['eva.map'].create({'name': 'Bundle Map'})
         calls = self.env['eva.map.call'].create([{

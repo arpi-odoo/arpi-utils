@@ -52,3 +52,49 @@ registry.category("web_tour.tours").add("eva_call_trainer_solo", {
         },
     ],
 });
+
+registry.category("web_tour.tours").add("eva_call_trainer_menu", {
+    steps: () => [
+        {
+            content: "Opened from the menu, on a map",
+            trigger: ".o_eva_call_trainer .o_eva_call_trainer_map_select",
+        },
+        {
+            content: "The former sub menus are stat buttons",
+            trigger: ".o_eva_call_trainer .oe_stat_button:contains(Scores)",
+        },
+        {
+            trigger: ".o_eva_call_trainer .oe_stat_button:contains(Call Stats)",
+        },
+        {
+            trigger: ".o_eva_call_trainer .oe_stat_button:contains(Trainings)",
+        },
+        {
+            content: "Change the map",
+            trigger: ".o_eva_call_trainer_map_select",
+            run: "selectByLabel Menu Tour Map B",
+        },
+        {
+            trigger: ".o_eva_call_trainer p:contains(1 calls, 1 images)",
+        },
+        {
+            trigger: "#eva_ct_rounds",
+            run: "edit 1",
+        },
+        {
+            trigger: "button:contains(Play solo)",
+            run: "click",
+        },
+        {
+            content: "The training is on the chosen map",
+            trigger: ".o_eva_call_trainer_countdown",
+        },
+        {
+            trigger: ".o_eva_call_trainer input:enabled",
+            run: "edit Mid && press Enter",
+        },
+        {
+            trigger: ".o_eva_call_trainer h2:contains(Menu Tour Map B: results)",
+        },
+    ],
+});

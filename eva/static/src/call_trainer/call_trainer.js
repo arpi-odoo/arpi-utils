@@ -8,6 +8,7 @@ import { useService } from "@web/core/utils/hooks";
 import { standardActionServiceProps } from "@web/webclient/actions/action_plugin";
 
 const SETTINGS_STORAGE_KEY = "eva.call_trainer.settings";
+const MAP_STORAGE_KEY = "eva.call_trainer.map_id";
 const DEFAULT_SETTINGS = { round_count: 10, lives: 3, time_per_round: 10 };
 const COUNTDOWN_SECONDS = 3;
 const FEEDBACK_DELAY = { correct: 900, wrong: 2200, timeout: 2200 };
@@ -307,6 +308,15 @@ export class CallTrainer extends Component {
         this.state.screen = "loading";
         this.state.training = null;
         this.props.updateActionState?.({ resId: false });
+        if (!this.state.maps.length) {
+            this.state.maps = await this.orm.searchRead("eva.map", [["call_ids", "!=", false]], ["name"]);
+        }
+        // Opened from the menu: the last map played, else the first one.
+        if (!this.mapId) {
+            const lastMapId = Number(browser.localStorage.getItem(MAP_STORAGE_KEY));
+            const map = this.state.maps.find((m) => m.id === lastMapId) || this.state.maps[0];
+            this.mapId = map?.id || false;
+        }
         if (this.mapId) {
             this.state.home = await this.orm.call(TRAINING_MODEL, "get_trainer_home", [this.mapId]);
             // Load the images right away, so that a training can start at once.
@@ -315,13 +325,24 @@ export class CallTrainer extends Component {
             this.busService.addChannel(this.channel);
         } else {
             this.state.home = null;
-            this.state.maps = await this.orm.searchRead("eva.map", [["call_ids", "!=", false]], ["name", "banner_card"]);
         }
         this.state.screen = "home";
     }
 
-    selectMap(mapId) {
-        this.mapId = mapId;
+    get mapOptions() {
+        // The current map may have no call yet (opened from its form).
+        const maps = this.state.maps;
+        const current = this.state.home?.map;
+        return current && !maps.some((m) => m.id === current.id) ? [current, ...maps] : maps;
+    }
+
+    onMapChange(ev) {
+        this.mapId = Number(ev.target.value);
+        try {
+            browser.localStorage.setItem(MAP_STORAGE_KEY, String(this.mapId));
+        } catch {
+            // Remembering the map is a convenience only.
+        }
         this.loadHome();
     }
 
@@ -533,8 +554,8 @@ export class CallTrainer extends Component {
         }
     }
 
-    openStats() {
-        this.action.doAction("eva.action_eva_call_training_answer", {
+    openStatAction(xmlId) {
+        this.action.doAction(xmlId, {
             additionalContext: { search_default_map_id: this.mapId },
         });
     }

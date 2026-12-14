@@ -83,7 +83,10 @@ async function readPrTask(token, key) {
     let data;
     try {
         data = await graphql(token, `query($owner: String!, $name: String!, $number: Int!) {
-            repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${PR_FIELDS} } }
+            repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                ${PR_FIELDS}
+                commits(last: 50) { nodes { commit { message } } }
+            } }
         }`, { owner, name, number: Number(number) });
     } catch (e) {
         if (/Could not resolve/.test(e.message)) {
@@ -104,8 +107,19 @@ async function readPrTask(token, key) {
         cancelled: false,
         assignees: [node.author?.login || 'ghost'],
         url: node.url,
+        sentry: sentryIssue([node.body, ...(node.commits?.nodes || []).map((c) => c.commit.message)].join('\n')),
         node,
     };
+}
+
+/** The Sentry issue a text refers to ("sentry-1234567890" or its URL), as { id, url }; null if none. */
+function sentryIssue(text) {
+    const m = String(text || '').match(/\bsentry[-_ #]?(\d{5,})\b|sentry\.io\/(?:organizations\/[\w-]+\/)?issues\/(\d+)/i);
+    if (!m) {
+        return null;
+    }
+    const id = m[1] || m[2];
+    return { id, url: `https://online.sentry.io/issues/${id}` };
 }
 
 // ------------------------------------------------------------------------- PRs

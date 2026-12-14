@@ -49,6 +49,13 @@
         background: linear-gradient(to top, rgba(0, 0, 0, .75), rgba(0, 0, 0, .1) 60%, transparent);
     }
 
+    // Over a photo, light or dark theme alike: no theme colors (the dark
+    // theme swaps white and black, so .text-white would turn black).
+    .o_eva_call_trainer_hero_caption,
+    .o_eva_call_trainer_hero_title {
+        color: #fff;
+    }
+
     .o_eva_call_trainer_hero_title {
         font-size: clamp(1.75rem, 4vw, 3rem);
         letter-spacing: .05em;

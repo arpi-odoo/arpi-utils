@@ -25,8 +25,14 @@
                             <field name="aliases" placeholder="e.g. Middle Door, MD"/>
                         </group>
                     </group>
+                    <!-- Images are uploaded straight to the server, several at once: adding
+                         them one by one in the form gets slower with each unsaved image. -->
+                    <div class="mb-3">
+                        <widget name="attach_document" string="Upload Images" action="action_attach_images"
+                            highlight="1" options="{'accepted_file_extensions': 'image/*'}"/>
+                    </div>
                     <field name="image_ids" mode="kanban" context="{'default_call_id': id}">
-                        <kanban>
+                        <kanban create="0">
                             <templates>
                                 <t t-name="card" class="p-0">
                                     <field name="image_512" widget="image" class="w-100" options="{'img_class': 'w-100 object-fit-cover', 'size': [0, 160]}"/>
@@ -46,7 +52,9 @@
         <field name="name">eva.map.call.list</field>
         <field name="model">eva.map.call</field>
         <field name="arch" type="xml">
-            <list>
+            <!-- Calls are edited inline, and opened as their own page to manage
+                 their images (which saves the map first): see the call form. -->
+            <list editable="bottom" open_form_view="1">
                 <field name="sequence" widget="handle"/>
                 <field name="cover_image" widget="image" options="{'size': [96, 54], 'img_class': 'rounded object-fit-cover'}"/>
                 <field name="name"/>

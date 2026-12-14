@@ -109,6 +109,30 @@ class EvaMapCall(models.Model):
                 return False
         return True
 
+    def action_attach_images(self, attachment_ids):
+        """Turn the files uploaded on the call (see the "Upload Images" button)
+        into its images. Uploading them straight to the server, all at once,
+        is much lighter than adding them one by one in the form, where every
+        new image sends all the unsaved ones to the server again."""
+        self.ensure_one()
+        attachments = self.env['ir.attachment'].browse(attachment_ids).filtered(
+            lambda attachment: attachment.res_model == self._name and attachment.res_id == self.id)
+        images = attachments.filtered(lambda attachment: (attachment.mimetype or '').startswith('image/'))
+        self.env['eva.map.call.image'].create([
+            {'call_id': self.id, 'image': attachment.raw} for attachment in images
+        ])
+        attachments.unlink()
+        if len(images) < len(attachments):
+            return {
+                'type': 'ir.actions.client',
+                'tag': 'display_notification',
+                'params': {
+                    'type': 'warning',
+                    'message': self.env._('Only images can be added to a call: the other files were ignored.'),
+                },
+            }
+        return False
+
     def action_open_answers(self):
         self.ensure_one()
         return {
@@ -143,8 +167,9 @@ class EvaMapCallImage(models.Model):
                 record.image, size=(TRAINING_IMAGE_SIZE, TRAINING_IMAGE_SIZE),
                 quality=TRAINING_IMAGE_QUALITY, output_format='JPEG',
             )
-            # Unprocessable images (e.g. WebP) come back as they are.
-            record.image_training = BinaryBytes(image, 'call.jpg') if isinstance(image, bytes) else image
+            # Images left as they are (e.g. WebP) come back as a plain buffer:
+            # the trainer then uses the original image instead.
+            record.image_training = BinaryBytes(image, 'call.jpg') if isinstance(image, bytes) else False
 
     def _get_trainer_key(self):
         """Opaque identifier of the image in the Call Trainer, which doesn't

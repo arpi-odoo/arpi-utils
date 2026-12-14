@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import HttpCase, new_test_user, tagged, TransactionCase
-from odoo.tools import BinaryBytes
+from odoo.tools import BinaryBytes, file_open
 
 from odoo.addons.bus.tests.common import WebsocketCase
 from odoo.addons.eva.models.eva_map_call import normalize_call, typo_distance
@@ -45,6 +45,33 @@ class TestCallTrainer(TransactionCase):
         self.assertEqual(training_image.format, 'JPEG')
         self.assertEqual(training_image.size, (1280, 720))
         self.assertLess(len(light), len(original))
+
+    def test_training_image_webp(self):
+        with file_open('eva/static/maps/ceres.webp', 'rb') as webp:
+            call_image = self.env['eva.map.call.image'].create({'call_id': self.box.id, 'image': BinaryBytes(webp.read())})
+        self.assertTrue(call_image._get_trainer_content())
+
+    def test_attach_images(self):
+        Attachment = self.env['ir.attachment']
+        attachments = Attachment.create([{
+            'name': name,
+            'raw': content,
+            'res_model': 'eva.map.call',
+            'res_id': self.top.id,
+        } for name, content in [('a.png', _image()), ('b.png', _image()), ('notes.txt', b'not an image')]])
+        other_call_attachment = Attachment.create({
+            'name': 'c.png', 'raw': _image(), 'res_model': 'eva.map.call', 'res_id': self.box.id,
+        })
+        images_before = self.top.image_ids
+
+        action = self.top.action_attach_images((attachments | other_call_attachment).ids)
+
+        new_images = self.top.image_ids - images_before
+        self.assertEqual(len(new_images), 2)
+        self.assertTrue(all(new_images.mapped('image_512')))
+        self.assertFalse(attachments.exists(), "The uploaded files are only a way in")
+        self.assertTrue(other_call_attachment.exists(), "Another call's files are left alone")
+        self.assertEqual(action['params']['type'], 'warning', "The non-image file is reported")
 
     def test_normalize_and_distance(self):
         self.assertEqual(normalize_call(' Mid-Dóor '), 'middoor')
